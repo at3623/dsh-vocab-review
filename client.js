@@ -51,10 +51,15 @@ window.__ModuleLoader__.load({
       reminderDue: 'due now — open Review to start',
       settings: 'Limits & reminder',
       dailyNewLimit: 'New words / day',
-      dailyReviewLimit: 'Review words / day',
       dailyTotalLimit: 'Total questions / day',
       dailyMinutesLimit: 'Minutes / day',
       reminderMaxPerDay: 'Reminders / day',
+      duePushLabel: 'Auto-push due reviews to QQ',
+      dueTracks: 'Due by track',
+      tierWrong: 'wrong',
+      tierFuzzy: 'doubtful',
+      tierOk: 'known',
+      tierNew: 'new',
       unlimited: '0 = unlimited',
       save: 'Save',
       saved: 'Saved',
@@ -153,10 +158,15 @@ window.__ModuleLoader__.load({
       reminderDue: '个单词已到期，打开复习即可开始',
       settings: '限额与提醒',
       dailyNewLimit: '每日新词上限',
-      dailyReviewLimit: '每日复习上限',
       dailyTotalLimit: '每日总题数上限',
       dailyMinutesLimit: '每日分钟上限',
       reminderMaxPerDay: '每日提醒次数',
+      duePushLabel: '复习词到期时自动在 QQ 推送提问',
+      dueTracks: '到期分档',
+      tierWrong: '错',
+      tierFuzzy: '存疑',
+      tierOk: '对',
+      tierNew: '新词',
       unlimited: '0 = 不限制',
       save: '保存',
       saved: '已保存',
@@ -709,6 +719,7 @@ window.__ModuleLoader__.load({
       const due = snapshot ? snapshot.dueToday : 0
       const wrong = snapshot ? snapshot.wrongCount : 0
       const total = snapshot ? snapshot.total : 0
+      const dueTiers = snapshot && snapshot.dueTiers ? snapshot.dueTiers : { wrong: 0, fuzzy: 0, ok: 0, new: 0 }
       const loop = snapshot ? snapshot.loop : 'idle'
       const running = loop === 'running'
       const turnInFlight = Boolean(snapshot && snapshot.turnInFlight)
@@ -868,6 +879,11 @@ window.__ModuleLoader__.load({
             'div',
             { className: 'vr-counters' },
             `${t('today')}: ${t('newLabel')} ${counters.new} · ${t('reviewLabel')} ${counters.review} · ${counters.total} ${t('questions')} · ${Math.round(counters.minutes)} ${t('minutes')}`,
+          ),
+          h(
+            'div',
+            { className: 'vr-counters' },
+            `${t('dueTracks')}: ${t('tierWrong')} ${dueTiers.wrong} · ${t('tierFuzzy')} ${dueTiers.fuzzy} · ${t('tierOk')} ${dueTiers.ok} · ${t('tierNew')} ${dueTiers.new}`,
           ),
           quota ? h('div', { className: 'vr-quota', role: 'status' }, quota.message) : null,
           !running && idleReason && idleReason.kind === 'no-due'
@@ -1039,7 +1055,6 @@ window.__ModuleLoader__.load({
               { className: 'vr-grid' },
               ...[
                 ['dailyNewLimit', t('dailyNewLimit')],
-                ['dailyReviewLimit', t('dailyReviewLimit')],
                 ['dailyTotalLimit', t('dailyTotalLimit')],
                 ['dailyMinutesLimit', t('dailyMinutesLimit')],
                 ['reminderMaxPerDay', t('reminderMaxPerDay')],
@@ -1059,6 +1074,18 @@ window.__ModuleLoader__.load({
                   }),
                 ),
               ),
+            ),
+            h(
+              'label',
+              { className: 'vr-field', key: 'qqDuePush' },
+              h('span', null, t('duePushLabel')),
+              h('input', {
+                type: 'checkbox',
+                checked: !(settingsDraft && settingsDraft.qqDuePush === false),
+                onChange: (event) =>
+                  setSettingsDraft((draft) => ({ ...(draft || {}), qqDuePush: Boolean(event.target.checked) })),
+                disabled: saving,
+              }),
             ),
             h('div', { className: 'vr-unlimited' }, t('unlimited')),
             h(

@@ -68,18 +68,30 @@ const DEFAULTS = {
   examLevel: 'cet4',
   // The gap a ✅ earns when the word sits on rung N, i.e. after N successful
   // steps: 10m (consolidate a relearned word) → 1d → 3d → 7d → 14d → 30d.
-  // The old 30m/3h/12h/2d/7d/30d ladder re-asked a correct word 3-4 times in
-  // the same day, which is what made a session feel like "the same words again".
+  // Consecutive correct answers keep doubling the gap — that is the "连续答对
+  // 逐渐降低复习频率" track.
   ladderMinutes: [10, 1440, 4320, 10080, 20160, 43200],
+  // The doubtful (🤔) track has its own, shorter ladder: a word you only half
+  // knew comes back in minutes/hours instead of days, and consecutive doubtful
+  // answers climb this ladder.
+  fuzzyLadderMinutes: [10, 240, 1440, 4320],
+  // Proactive QQ push: when review words are due and nobody is studying, push
+  // the first question to the QQ chat that last talked to the bot.
+  qqDuePush: true,
+  qqDuePushCooldownMinutes: 60,
+  qqDuePushMaxPerDay: 3,
+  qqDuePushFromHour: 8,
+  qqDuePushToHour: 22,
   highMultiplier: 0.7,
   lowMultiplier: 1.6,
   maxRecentErrors: 5,
   startPrompt: '开始词汇复习',
   continuePrompt: '继续复习',
   dataDir: '',
-  // Daily quota defaults; 0 means unlimited.
+  // Daily quota defaults; 0 means unlimited. New words have their own quota and
+  // reviews are unlimited: reviews must never eat into the new-word budget, and
+  // they are not capped at all (they are scheduled by their own track).
   dailyNewLimit: 20,
-  dailyReviewLimit: 50,
   dailyTotalLimit: 0,
   dailyMinutesLimit: 0,
   reminderMaxPerDay: 1,
@@ -91,7 +103,7 @@ const DEFAULTS = {
   qqApiBase: 'https://api.sgroup.qq.com',
 }
 
-const SETTINGS_KEYS = ['dailyNewLimit', 'dailyReviewLimit', 'dailyTotalLimit', 'dailyMinutesLimit', 'reminderMaxPerDay']
+const SETTINGS_KEYS = ['dailyNewLimit', 'dailyTotalLimit', 'dailyMinutesLimit', 'reminderMaxPerDay']
 
 /** Base forms that are unambiguously high frequency in everyday English. */
 const HIGH_FREQUENCY = new Set((
@@ -148,6 +160,15 @@ function clampEase(value) {
   return Math.min(1.5, Math.max(0.7, Math.round(n * 100) / 100))
 }
 
+/** Which review track a word is on. Older ledgers only stored timestamps. */
+function inferTier(value) {
+  if (value && (value.tier === 'ok' || value.tier === 'fuzzy' || value.tier === 'wrong')) return value.tier
+  if (!value || !Number.isFinite(value.lastResultAt)) return 'new'
+  if (value.lastErrorAt === value.lastResultAt) return 'wrong'
+  if (value.lastFuzzyAt === value.lastResultAt) return 'fuzzy'
+  return 'ok'
+}
+
 /** The v2.2 default ladder. Configs still carrying it are treated as "not customised". */
 const LEGACY_DEFAULT_LADDER = [30, 180, 720, 2880, 10080, 43200]
 
@@ -177,6 +198,17 @@ function resolveConfig(config) {
     includeHighFreq: raw.includeHighFreq === false ? false : DEFAULTS.includeHighFreq,
     examLevel: normalizeExamLevel(raw.examLevel, DEFAULTS.examLevel),
     ladderMinutes,
+    fuzzyLadderMinutes: (() => {
+      const list = Array.isArray(raw.fuzzyLadderMinutes)
+        ? raw.fuzzyLadderMinutes.map(Number).filter((n) => Number.isFinite(n) && n > 0)
+        : []
+      return list.length > 0 ? list : DEFAULTS.fuzzyLadderMinutes.slice()
+    })(),
+    qqDuePush: raw.qqDuePush === false ? false : DEFAULTS.qqDuePush,
+    qqDuePushCooldownMinutes: clampNum(raw.qqDuePushCooldownMinutes, 5, 1440, DEFAULTS.qqDuePushCooldownMinutes),
+    qqDuePushMaxPerDay: clampInt(raw.qqDuePushMaxPerDay, 0, 20, DEFAULTS.qqDuePushMaxPerDay),
+    qqDuePushFromHour: clampInt(raw.qqDuePushFromHour, 0, 23, DEFAULTS.qqDuePushFromHour),
+    qqDuePushToHour: clampInt(raw.qqDuePushToHour, 0, 24, DEFAULTS.qqDuePushToHour),
     highMultiplier: clampNum(raw.highMultiplier, 0.1, 3, DEFAULTS.highMultiplier),
     lowMultiplier: clampNum(raw.lowMultiplier, 0.5, 5, DEFAULTS.lowMultiplier),
     maxRecentErrors: clampInt(raw.maxRecentErrors, 1, 20, DEFAULTS.maxRecentErrors),
@@ -184,7 +216,6 @@ function resolveConfig(config) {
     continuePrompt: typeof raw.continuePrompt === 'string' && raw.continuePrompt.trim() ? raw.continuePrompt.trim() : DEFAULTS.continuePrompt,
     dataDir: typeof raw.dataDir === 'string' && raw.dataDir.trim() ? raw.dataDir.trim() : join(dshHome, 'vocab-review'),
     dailyNewLimit: clampInt(raw.dailyNewLimit, 0, 10_000, DEFAULTS.dailyNewLimit),
-    dailyReviewLimit: clampInt(raw.dailyReviewLimit, 0, 10_000, DEFAULTS.dailyReviewLimit),
     dailyTotalLimit: clampInt(raw.dailyTotalLimit, 0, 10_000, DEFAULTS.dailyTotalLimit),
     dailyMinutesLimit: clampInt(raw.dailyMinutesLimit, 0, 24 * 60, DEFAULTS.dailyMinutesLimit),
     reminderMaxPerDay: clampInt(raw.reminderMaxPerDay, 0, 10, DEFAULTS.reminderMaxPerDay),
@@ -367,6 +398,9 @@ export function apply(ctx, config) {
       reminderVersion: 0,
       reminderAt: null,
       reminderDueCount: 0,
+      duePushAt: null,
+      duePushCount: 0,
+      duePushCountDate: '',
       qqLastSendAt: null,
       qqError: '',
       qqTarget: null,
@@ -400,6 +434,11 @@ export function apply(ctx, config) {
       lapses: Number.isFinite(value.lapses) ? value.lapses : 0,
       reps: Number.isFinite(value.reps) ? value.reps : 0,
       repsDate: typeof value.repsDate === 'string' ? value.repsDate : '',
+      // Three review tracks: 'ok' (答案对), 'fuzzy' (存疑), 'wrong' (答错).
+      // A never-asked word has no track yet ('new').
+      tier: inferTier(value),
+      streak: Number.isFinite(value.streak) ? value.streak : 0,
+      fuzzyStreak: Number.isFinite(value.fuzzyStreak) ? value.fuzzyStreak : 0,
       source: value.source === 'article' ? 'article' : value.source === 'exam' ? 'exam' : 'list',
     }
   }
@@ -461,6 +500,9 @@ export function apply(ctx, config) {
         if (Number.isFinite(parsed.reminderVersion)) next.reminderVersion = parsed.reminderVersion
         if (Number.isFinite(parsed.reminderAt)) next.reminderAt = parsed.reminderAt
         if (Number.isFinite(parsed.reminderDueCount)) next.reminderDueCount = parsed.reminderDueCount
+        if (Number.isFinite(parsed.duePushAt)) next.duePushAt = parsed.duePushAt
+        if (Number.isFinite(parsed.duePushCount)) next.duePushCount = parsed.duePushCount
+        if (typeof parsed.duePushCountDate === 'string') next.duePushCountDate = parsed.duePushCountDate
         if (Number.isFinite(parsed.qqLastSendAt)) next.qqLastSendAt = parsed.qqLastSendAt
         if (typeof parsed.qqError === 'string') next.qqError = parsed.qqError
         if (parsed.qqTarget && typeof parsed.qqTarget === 'object' && typeof parsed.qqTarget.id === 'string') {
@@ -548,10 +590,11 @@ export function apply(ctx, config) {
   function loadSettings() {
     const next = {
       dailyNewLimit: cfg.dailyNewLimit,
-      dailyReviewLimit: cfg.dailyReviewLimit,
       dailyTotalLimit: cfg.dailyTotalLimit,
       dailyMinutesLimit: cfg.dailyMinutesLimit,
       reminderMaxPerDay: cfg.reminderMaxPerDay,
+      // Proactive QQ push switch (panel-editable; tuning lives in the patch).
+      qqDuePush: cfg.qqDuePush,
       lastRemindedDate: '',
       remindCountDate: '',
       remindCount: 0,
@@ -572,6 +615,7 @@ export function apply(ctx, config) {
       for (const key of SETTINGS_KEYS) {
         if (Number.isFinite(parsed[key])) next[key] = parsed[key]
       }
+      if (typeof parsed.qqDuePush === 'boolean') next.qqDuePush = parsed.qqDuePush
       if (typeof parsed.lastRemindedDate === 'string') next.lastRemindedDate = parsed.lastRemindedDate
       if (typeof parsed.remindCountDate === 'string') next.remindCountDate = parsed.remindCountDate
       if (Number.isFinite(parsed.remindCount)) next.remindCount = parsed.remindCount
@@ -1042,12 +1086,11 @@ export function apply(ctx, config) {
     if (settings.dailyTotalLimit > 0 && counters.total >= settings.dailyTotalLimit) {
       return { kind: 'total', used: counters.total, limit: settings.dailyTotalLimit }
     }
-    if (isNewWord(word)) {
-      if (settings.dailyNewLimit > 0 && counters.new >= settings.dailyNewLimit) {
-        return { kind: 'new', used: counters.new, limit: settings.dailyNewLimit }
-      }
-    } else if (settings.dailyReviewLimit > 0 && counters.review >= settings.dailyReviewLimit) {
-      return { kind: 'review', used: counters.review, limit: settings.dailyReviewLimit }
+    // Only NEW words have a daily quota. Reviews are scheduled by their own
+    // track (ok / fuzzy / wrong) and are never capped, so a review backlog can
+    // never eat into the new-word budget.
+    if (isNewWord(word) && settings.dailyNewLimit > 0 && counters.new >= settings.dailyNewLimit) {
+      return { kind: 'new', used: counters.new, limit: settings.dailyNewLimit }
     }
     if (settings.dailyMinutesLimit > 0 && counters.minutes >= settings.dailyMinutesLimit) {
       return { kind: 'minutes', used: Math.round(counters.minutes), limit: settings.dailyMinutesLimit }
@@ -1159,11 +1202,27 @@ export function apply(ctx, config) {
     return best
   }
 
-  function intervalOf(word, stageOverride) {
-    const requested = Number.isFinite(stageOverride) ? stageOverride : word.stage
-    const stage = Math.min(Math.max(0, Math.trunc(requested)), cfg.ladderMinutes.length - 1)
-    const minutes = cfg.ladderMinutes[stage] * frequencyMultiplier(word.freq, cfg) * clampEase(word.ease)
+  function intervalAt(ladder, index, word) {
+    const rung = Math.min(Math.max(0, Math.trunc(Number.isFinite(index) ? index : 0)), ladder.length - 1)
+    const minutes = ladder[rung] * frequencyMultiplier(word.freq, cfg) * clampEase(word.ease)
     return Math.max(60_000, Math.round(minutes * 60_000))
+  }
+
+  /** Correct track: rung N means N consecutive good answers. */
+  function intervalOf(word, stageOverride) {
+    const stage = Number.isFinite(stageOverride) ? stageOverride : word.stage
+    return intervalAt(cfg.ladderMinutes, stage, word)
+  }
+
+  // ── Three review tracks ──────────────────────────────────────────────────
+  // ok    : consecutive ✅ answers climb the days ladder (1d → 3d → 7d → 14d → 30d)
+  // fuzzy : 🤔 answers have their own short ladder (10m → 4h → 1d → 3d)
+  // wrong : ❌ retries after retryDelayMinutes, then re-learns through the ok track
+  function fuzzyIntervalOf(word, factor = 1) {
+    const base = intervalAt(cfg.fuzzyLadderMinutes, word.fuzzyStreak || 0, word)
+    const scaled = Math.round(base * factor)
+    const floor = Math.round(cfg.retryDelayMinutes * 60_000)
+    return Math.min(Math.max(floor, scaled), base)
   }
 
   // A word is not asked more than cfg.maxRepsPerDay times in one day: after the
@@ -1184,36 +1243,25 @@ export function apply(ctx, config) {
     return date.getTime() + Math.floor(Math.random() * 90) * 60_000
   }
 
-  // "Fuzzy" is a partial step. A hedged but on-target answer keeps half the
-  // interval; an answer that only half-matched the gloss is weaker, so it
-  // comes back sooner — a small gradient inside the same grade.
-  function fuzzyIntervalOf(word, factor = 0.5) {
-    const base = intervalOf(word)
-    const scaled = Math.round(base * factor)
-    const floor = Math.round(cfg.retryDelayMinutes * 60_000)
-    return Math.min(Math.max(floor, scaled), base)
-  }
-
   // A word is never asked before it is due: `dueAt` is the whole schedule.
-  // Inside the due set, error-prone reviews come first, but every batch also
-  // reserves `newWordsPerBatch` slots for never-asked words: otherwise a review
-  // backlog keeps refilling the queue with the same handful of words and the
-  // hundreds of imported words never get asked at all.
+  // Inside the due set the three tracks are ordered weakest-first (wrong →
+  // fuzzy → ok), and the new-word slots are put at the FRONT of the batch so a
+  // review backlog can never silently eat a beginner's new-word budget.
   function buildQueue(now = Date.now()) {
     const due = dueNowList(now)
-    const dueReviews = due.filter((word) => !isNewWord(word))
     const dueNew = due.filter((word) => isNewWord(word))
-    const boosted = dueReviews
-      .filter((word) => word.errors > 0)
-      .sort((a, b) => b.errors - a.errors || a.dueAt - b.dueAt)
-      .slice(0, cfg.wrongInject)
-    const boostedSet = new Set(boosted.map((word) => word.word))
-    const restReviews = dueReviews
-      .filter((word) => !boostedSet.has(word.word))
-      .sort((a, b) => a.dueAt - b.dueAt)
+    const reviewsByTier = { wrong: [], fuzzy: [], ok: [] }
+    for (const word of due) {
+      if (isNewWord(word)) continue
+      const tier = word.tier === 'wrong' || word.tier === 'fuzzy' ? word.tier : 'ok'
+      reviewsByTier[tier].push(word)
+    }
+    for (const tier of ['wrong', 'fuzzy', 'ok']) {
+      reviewsByTier[tier].sort((a, b) => a.dueAt - b.dueAt || (b.errors || 0) - (a.errors || 0))
+    }
+    const reviews = [...reviewsByTier.wrong, ...reviewsByTier.fuzzy, ...reviewsByTier.ok]
     const fresh = dueNew.sort((a, b) => a.dueAt - b.dueAt)
     const newQuota = Math.min(cfg.newWordsPerBatch, cfg.queueSize)
-    const reviewTarget = cfg.queueSize - newQuota
     const picked = []
     const seen = new Set()
     const take = (word) => {
@@ -1223,38 +1271,32 @@ export function apply(ctx, config) {
       picked.push(word.word)
       return true
     }
-    // 1. Due reviews, up to the review share of the batch.
-    for (const word of [...boosted, ...restReviews]) {
-      if (picked.length >= reviewTarget) break
-      take(word)
-    }
-    // 2. The reserved new-word slots.
+    // 1. The reserved new-word slots come first.
     for (const word of fresh) {
-      if (picked.length >= reviewTarget + newQuota) break
+      if (picked.length >= newQuota) break
       take(word)
     }
-    // 3. Whatever is left when one side has fewer words than planned.
-    for (const word of [...boosted, ...restReviews, ...fresh]) {
+    // 2. Due reviews, weakest track first.
+    for (const word of reviews) {
+      if (picked.length >= cfg.queueSize) break
+      take(word)
+    }
+    // 3. More new words only when the review side ran out.
+    for (const word of fresh) {
       if (picked.length >= cfg.queueSize) break
       take(word)
     }
     return picked
   }
 
-  // Pick the next word inside the queue; due reviews are preferred over new
-  // words, and a word whose type limit is exhausted is skipped when another
-  // eligible word remains.
+  // Pick the next word in queue order; a word whose daily quota is exhausted is
+  // skipped so the rest of the batch can still be asked.
   function pickEligible() {
-    const reviews = []
-    const newWords = []
     for (const key of state.queue) {
       const word = state.words[key]
       if (!word) continue
-      if (isNewWord(word)) newWords.push(word)
-      else reviews.push(word)
+      if (!blockFor(word)) return word
     }
-    for (const word of reviews) if (!blockFor(word)) return word
-    for (const word of newWords) if (!blockFor(word)) return word
     return null
   }
 
@@ -1539,27 +1581,37 @@ export function apply(ctx, config) {
       if (!bank.includes(extra)) word.meanings = [...(word.meanings || []), extra].slice(-4)
     }
     word.lastResultAt = now
+    const previousTier = word.tier === 'wrong' || word.tier === 'fuzzy' ? word.tier : 'ok'
     if (verdict === 'fuzzy') {
-      // Same stage, shorter interval: it returns soon without being thrown back
-      // to step one like a real mistake. Ease nudges down slightly.
+      // Doubtful track: its own short ladder (10m → 4h → 1d → 3d) while the
+      // word stays "存疑". A sequence of doubtful answers climbs that ladder.
       word.fuzzy += 1
       word.lastFuzzyAt = now
+      word.tier = 'fuzzy'
+      word.streak = 0
       word.ease = clampEase(clampEase(word.ease) - 0.05)
-      word.dueAt = now + fuzzyIntervalOf(word, options.fuzzyFactor === 0.35 ? 0.35 : 0.5)
+      word.dueAt = now + fuzzyIntervalOf(word, options.fuzzyFactor === 0.35 ? 0.35 : 1)
+      word.fuzzyStreak = Math.min((word.fuzzyStreak || 0) + 1, cfg.fuzzyLadderMinutes.length - 1)
       state.dailyCounters.fuzzy = (state.dailyCounters.fuzzy || 0) + 1
     } else if (verdict === 'correct') {
-      // The interval belongs to the rung the word is on NOW; the ladder only
-      // steps up afterwards. A word that is right on its very first try is
-      // already known, so it skips the 10-minute consolidation rung and starts
-      // at one day — that is what stops a known word from being asked three or
-      // four times on the same day.
+      // Correct track. The interval belongs to the rung the word is on NOW; the
+      // ladder only steps up afterwards, so consecutive ✅ answers keep widening
+      // the gap. A clean first try skips the 10-minute consolidation rung; a
+      // word that was wrong starts from the bottom rung again; a word that was
+      // only doubtful resumes at one day.
       word.correct += 1
       const cleanFirstTry =
         word.correct === 1 && word.errors === 0 && word.fuzzy === 0 && (word.lapses || 0) === 0
-      let stage = Math.min(word.stage, cfg.ladderMinutes.length - 1)
-      if (cleanFirstTry && stage === 0) stage = Math.min(1, cfg.ladderMinutes.length - 1)
+      let stage
+      if (cleanFirstTry) stage = Math.min(1, cfg.ladderMinutes.length - 1)
+      else if (previousTier === 'wrong') stage = 0
+      else if (previousTier === 'fuzzy') stage = Math.min(1, cfg.ladderMinutes.length - 1)
+      else stage = Math.min(word.stage, cfg.ladderMinutes.length - 1)
       word.dueAt = now + intervalOf(word, stage)
       word.stage = Math.min(stage + 1, cfg.ladderMinutes.length - 1)
+      word.tier = 'ok'
+      word.streak = previousTier === 'wrong' ? 1 : (word.streak || 0) + 1
+      word.fuzzyStreak = 0
       word.ease = clampEase(clampEase(word.ease) + 0.05)
     } else {
       word.errors += 1
@@ -1568,6 +1620,9 @@ export function apply(ctx, config) {
       // panel shows as "forgotten again".
       if (word.stage > 0) word.lapses = (word.lapses || 0) + 1
       word.stage = 0
+      word.streak = 0
+      word.fuzzyStreak = 0
+      word.tier = 'wrong'
       word.ease = clampEase(clampEase(word.ease) - 0.15)
       // A mistake is followed by a short retry, never by a ladder rung.
       word.dueAt = now + Math.round(cfg.retryDelayMinutes * 60_000)
@@ -1663,6 +1718,9 @@ export function apply(ctx, config) {
         lapses: 0,
         reps: 0,
         repsDate: '',
+        tier: 'new',
+        streak: 0,
+        fuzzyStreak: 0,
         source: article ? 'article' : 'list',
       }
     }
@@ -1718,6 +1776,9 @@ export function apply(ctx, config) {
           lapses: 0,
           reps: 0,
           repsDate: '',
+          tier: 'new',
+          streak: 0,
+          fuzzyStreak: 0,
           source: 'exam',
         }
       }
@@ -2271,6 +2332,54 @@ export function apply(ctx, config) {
   ctx.effect(() => ctx.timer.interval(checkReminder, REMINDER_TICK_MS), `${PLUGIN}: reminder timer`)
   ctx.effect(() => ctx.timer.timeout(checkReminder, 2_000), `${PLUGIN}: reminder startup check`)
 
+  // ── Proactive QQ question push (req: 复习词到期时自动推送提问) ────────────
+  // A reminder line is passive; this actually asks the first due review word in
+  // the QQ chat once it is due, and starts the loop so the answer gets graded.
+  // Throttled three ways: cooldown between pushes, a daily cap, and a daytime
+  // window — otherwise a backlog of 20 due words would turn into 20 pushes.
+  function qqCanPush() {
+    if (qqBuiltinConnected()) return Boolean(state.qqTarget)
+    const binding = qqBinding()
+    return Boolean(binding.available && binding.target)
+  }
+
+  function checkDuePush() {
+    if (settings.qqDuePush === false || cfg.qqDuePush !== true) return
+    if (cfg.qqDuePushMaxPerDay <= 0) return
+    if (state.loop === 'running') return
+    const now = Date.now()
+    const hour = new Date(now).getHours()
+    if (cfg.qqDuePushToHour > cfg.qqDuePushFromHour) {
+      if (hour < cfg.qqDuePushFromHour || hour >= cfg.qqDuePushToHour) return
+    }
+    const today = todayKey()
+    if (state.duePushCountDate !== today) {
+      state.duePushCountDate = today
+      state.duePushCount = 0
+    }
+    if (state.duePushCount >= cfg.qqDuePushMaxPerDay) return
+    if (Number.isFinite(state.duePushAt) && now - state.duePushAt < cfg.qqDuePushCooldownMinutes * 60_000) return
+    if (!qqMode() || !qqCanPush()) return
+    const target = routedSessionId() || selectedSessionId() || ''
+    if (!target) return
+    const due = dueNowList(now).filter((word) => !isNewWord(word))
+    if (due.length === 0) return
+    const started = startLoop(target)
+    if (!started.ok) return
+    state.duePushAt = now
+    state.duePushCount += 1
+    saveLedger()
+    const head = state.words[state.queue[0]]
+    const wrongCount = due.filter((word) => word.tier === 'wrong').length
+    const fuzzyCount = due.filter((word) => word.tier === 'fuzzy').length
+    if (head) {
+      qqPushText(`⏰ 有 ${due.length} 个复习词到期（错 ${wrongCount} · 存疑 ${fuzzyCount}）。开始复习，第一题：Q: ${head.word}`)
+    }
+    ctx.logger?.info?.(`${PLUGIN}: [qq] due push #${state.duePushCount} today (${due.length} due reviews)`)
+  }
+
+  ctx.effect(() => ctx.timer.interval(checkDuePush, REMINDER_TICK_MS), `${PLUGIN}: due-push timer`)
+
   // ── Strong-pause Stop (req. 8) ───────────────────────────────────────────
   // Same cancellation sequence as dsh-interrupt-button: cancel the selected
   // session's turn, kill its background jobs and terminals, interrupt its
@@ -2434,8 +2543,20 @@ export function apply(ctx, config) {
         errors: word.errors,
         fuzzy: word.fuzzy,
         stage: word.stage,
+        tier: word.tier || 'ok',
         dueAt: word.dueAt,
       }))
+    const dueList = all.filter((word) => word.dueAt <= now)
+    const dueTiers = { wrong: 0, fuzzy: 0, ok: 0, new: 0 }
+    for (const word of dueList) {
+      const tier = isNewWord(word) ? 'new' : word.tier === 'wrong' || word.tier === 'fuzzy' ? word.tier : 'ok'
+      dueTiers[tier] += 1
+    }
+    const tiers = { wrong: 0, fuzzy: 0, ok: 0, new: 0 }
+    for (const word of all) {
+      const tier = isNewWord(word) ? 'new' : word.tier === 'wrong' || word.tier === 'fuzzy' ? word.tier : 'ok'
+      tiers[tier] += 1
+    }
     return {
       loop: state.loop,
       idleReason: state.idleReason,
@@ -2448,8 +2569,11 @@ export function apply(ctx, config) {
       qq: qqStatus(),
       client: clientDiagnostics(),
       interruptAt: Number.isFinite(state.interruptAt) ? state.interruptAt : null,
-      dueNow: all.filter((word) => word.dueAt <= now).length,
+      dueNow: dueList.length,
       dueToday: all.filter((word) => word.dueAt <= end).length,
+      dueTiers,
+      tiers,
+      newCount: tiers.new,
       wrongCount: wrong.length,
       fuzzyCount: all.filter((word) => word.fuzzy > 0).length,
       total: all.length,
@@ -2472,18 +2596,30 @@ export function apply(ctx, config) {
         examLevel: cfg.examLevel,
         articleMaxWords: cfg.articleMaxWords,
         ladder: cfg.ladderMinutes.slice(),
+        fuzzyLadder: cfg.fuzzyLadderMinutes.slice(),
         retryDelayMinutes: cfg.retryDelayMinutes,
         newWordsPerBatch: cfg.newWordsPerBatch,
         maxRepsPerDay: cfg.maxRepsPerDay,
+        qqDuePushCooldownMinutes: cfg.qqDuePushCooldownMinutes,
+        qqDuePushMaxPerDay: cfg.qqDuePushMaxPerDay,
         lapses: all.reduce((sum, word) => sum + (word.lapses || 0), 0),
       },
       settings: {
         dailyNewLimit: settings.dailyNewLimit,
-        dailyReviewLimit: settings.dailyReviewLimit,
         dailyTotalLimit: settings.dailyTotalLimit,
         dailyMinutesLimit: settings.dailyMinutesLimit,
         reminderMaxPerDay: settings.reminderMaxPerDay,
+        qqDuePush: settings.qqDuePush !== false,
         channel: settings.channel,
+      },
+      duePush: {
+        enabled: settings.qqDuePush !== false && cfg.qqDuePush,
+        lastAt: Number.isFinite(state.duePushAt) ? state.duePushAt : null,
+        countToday: state.duePushCountDate === todayKey() ? state.duePushCount : 0,
+        maxPerDay: cfg.qqDuePushMaxPerDay,
+        cooldownMinutes: cfg.qqDuePushCooldownMinutes,
+        fromHour: cfg.qqDuePushFromHour,
+        toHour: cfg.qqDuePushToHour,
       },
       reminder: {
         version: state.reminderVersion,
@@ -2592,6 +2728,9 @@ export function apply(ctx, config) {
       word.lapses = 0
       word.reps = 0
       word.repsDate = ''
+      word.tier = 'new'
+      word.streak = 0
+      word.fuzzyStreak = 0
       word.lastAskedAt = null
       word.lastResultAt = null
       word.lastErrorAt = null
@@ -2714,6 +2853,8 @@ export function apply(ctx, config) {
       else if (key === 'reminderMaxPerDay') next[key] = clampInt(n, 0, 10, settings[key])
       else next[key] = clampInt(n, 0, 10_000, settings[key])
     }
+    // Proactive due-push switch (booleans are not in SETTINGS_KEYS).
+    if (body && typeof body.qqDuePush === 'boolean') next.qqDuePush = body.qqDuePush
     // Built-in QQ bot: credentials and switch. An empty secret keeps the saved
     // one; "__clear__" removes it.
     let qqChanged = false

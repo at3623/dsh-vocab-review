@@ -611,10 +611,12 @@ const fuzzyLedger = loadLedger(fuzzyDir)
 assert.equal(fuzzyLedger.words.cautious.fuzzy, 1)
 assert.equal(fuzzyLedger.words.cautious.correct, 0)
 assert.equal(fuzzyLedger.words.cautious.errors, 0)
-assert.equal(fuzzyLedger.words.cautious.stage, 0, 'fuzzy does not advance the ladder')
+assert.equal(fuzzyLedger.words.cautious.stage, 0, 'fuzzy does not advance the correct ladder')
+assert.equal(fuzzyLedger.words.cautious.tier, 'fuzzy', 'a doubted word moves to the doubtful track')
+assert.equal(fuzzyLedger.words.cautious.fuzzyStreak, 1)
 const fuzzyDueIn = fuzzyLedger.words.cautious.dueAt - Date.now()
-assert.ok(fuzzyDueIn > 4 * 60_000 && fuzzyDueIn <= 6 * 60_000, `fuzzy returns at half of the 10m rung, got ${Math.round(fuzzyDueIn / 60_000)}m`)
-console.log('PASS fuzzy: a hedged answer is neither correct nor wrong; half interval, stage kept')
+assert.ok(fuzzyDueIn > 8 * 60_000 && fuzzyDueIn <= 11 * 60_000, `doubtful track returns in 10m, got ${Math.round(fuzzyDueIn / 60_000)}m`)
+console.log('PASS fuzzy: a hedged answer moves the word to its own doubtful track (10m first rung)')
 
 // ── 16. Explicit 🤔 line, then a real ✅ advances the ladder ─────────────
 const halfDir = join(root, 'half')
@@ -636,14 +638,15 @@ fire(halfEnv2, answerText('✅ benefit = 好处'))
 await settle()
 halfLedger = loadLedger(halfDir)
 assert.equal(halfLedger.words.benefit.correct, 1)
-assert.equal(halfLedger.words.benefit.stage, 1, 'a matching ✅ advances the ladder after a fuzzy')
+assert.equal(halfLedger.words.benefit.tier, 'ok', 'a ✅ moves the word back to the correct track')
+assert.equal(halfLedger.words.benefit.stage, 2, 'a word that was only doubtful resumes at the one-day rung')
 const firstGap = halfLedger.words.benefit.dueAt - Date.now()
 assert.ok(
-  firstGap > 8 * 60_000 && firstGap < 12 * 60_000,
-  `a ✅ after a fuzzy still takes the 10m consolidation rung, got ${Math.round(firstGap / 60_000)}m`,
+  firstGap > 1300 * 60_000 && firstGap < 1500 * 60_000,
+  `a ✅ after a fuzzy waits one day, got ${Math.round(firstGap / 60_000)}m`,
 )
 assert.equal(halfLedger.lastConflict, null, 'a matching answer never creates a veto')
-console.log('PASS half-step: 🤔 is recorded as fuzzy, the following matching ✅ advances the ladder')
+console.log('PASS half-step: 🤔 puts the word on the doubtful track, a following ✅ returns it to the ok track at 1d')
 
 // ── 17. Weak-word book: state, master / forget / remove, CSV export ──────
 const bookDir = join(root, 'book')
@@ -1177,6 +1180,136 @@ assert.deepEqual(
 const customState = await state(freshEnv(join(root, 'custom-ladder'), { ladderMinutes: [60, 120] }))
 assert.deepEqual(customState.diag.ladder, [60, 120], 'a custom ladder is kept as-is')
 console.log('PASS ladder config: the legacy default is upgraded, explicit custom values are kept')
+
+// ── 40. Three review tracks: wrong / doubtful / correct pace differently ──
+const trackDir = join(root, 'tracks')
+const trackEnv = freshEnv(trackDir)
+await trackEnv.tools.get('vocab_import').execute({ words: 'alpha, beta, gamma' }, { agent: trackEnv.agent })
+fireUser(trackEnv, 'x')
+fire(trackEnv, answerText('❌ alpha = m'))
+await settle()
+fireUser(trackEnv, 'y')
+fire(trackEnv, answerText('🤔 beta = m'))
+await settle()
+fireUser(trackEnv, 'z')
+fire(trackEnv, answerText('✅ gamma = m'))
+await settle()
+const trackLedger = loadLedger(trackDir)
+assert.equal(trackLedger.words.alpha.tier, 'wrong', 'a ❌ puts the word on the wrong track')
+assert.equal(trackLedger.words.beta.tier, 'fuzzy', 'a 🤔 puts the word on the doubtful track')
+assert.equal(trackLedger.words.gamma.tier, 'ok', 'a ✅ puts the word on the correct track')
+const gapOf = (key) => Math.round((trackLedger.words[key].dueAt - trackLedger.words[key].lastResultAt) / 60_000)
+assert.ok(gapOf('alpha') <= 6, `wrong track retries in 5m, got ${gapOf('alpha')}m`)
+assert.ok(gapOf('beta') >= 9 && gapOf('beta') <= 11, `doubtful track comes back in 10m, got ${gapOf('beta')}m`)
+assert.ok(gapOf('gamma') >= 1300, `correct track waits a day, got ${gapOf('gamma')}m`)
+assert.ok(gapOf('alpha') < gapOf('beta') && gapOf('beta') < gapOf('gamma'), 'the three tracks are ordered wrong < doubtful < correct')
+const trackState = await state(trackEnv)
+assert.equal(trackState.tiers.wrong, 1)
+assert.equal(trackState.tiers.fuzzy, 1)
+assert.equal(trackState.tiers.ok, 1)
+assert.equal(trackState.tiers.new, 0)
+// A sequence of doubtful answers climbs the doubtful ladder.
+const doubtful = trackLedger.words.beta
+doubtful.dueAt = Date.now() - 1_000
+doubtful.lastResultAt = Date.now() - 6_000
+writeFileSync(join(trackDir, 'ledger.json'), JSON.stringify(trackLedger))
+const trackEnv2 = freshEnv(trackDir)
+assert.equal((await post(trackEnv2, 'start')).ok, true)
+fireUser(trackEnv2, 'y')
+fire(trackEnv2, answerText('🤔 beta = m'))
+await settle()
+const doubtfulAfter = loadLedger(trackDir).words.beta
+assert.equal(doubtfulAfter.fuzzyStreak, 2)
+const doubtfulGap = Math.round((doubtfulAfter.dueAt - doubtfulAfter.lastResultAt) / 60_000)
+assert.ok(doubtfulGap >= 200 && doubtfulGap <= 260, `the doubtful ladder climbs to 4h, got ${doubtfulGap}m`)
+console.log('PASS tracks: ❌ 5m, 🤔 10m→4h on its own ladder, ✅ 1d→3d on the correct ladder')
+
+// ── 41. Reviews are never capped; only new words have a daily quota ─────
+const noCapDir = join(root, 'no-review-cap')
+const noCapSeed = freshEnv(noCapDir)
+await noCapSeed.tools.get('vocab_import').execute({ words: 'delta' }, { agent: noCapSeed.agent })
+fireUser(noCapSeed, 'm')
+fire(noCapSeed, answerText('✅ delta = m'))
+await settle()
+const noCapLedger = loadLedger(noCapDir)
+noCapLedger.words.delta.dueAt = Date.now() - 1_000
+noCapLedger.words.delta.lastResultAt = Date.now() - 6_000
+noCapLedger.dailyCounters = { ...noCapLedger.dailyCounters, review: 500, new: 900, total: 1_400 }
+writeFileSync(join(noCapDir, 'ledger.json'), JSON.stringify(noCapLedger))
+const noCapEnv = freshEnv(noCapDir)
+const noCapStart = await post(noCapEnv, 'start')
+assert.equal(noCapStart.ok, true, 'a huge review counter does not block the review')
+assert.equal(noCapStart.value.queue[0], 'delta')
+assert.equal(noCapStart.value.quota, null)
+// New words keep their own quota: an exhausted new counter only blocks them.
+const newQuotaEnv = freshEnv(join(root, 'new-quota'), { dailyNewLimit: 1 })
+await newQuotaEnv.tools.get('vocab_import').execute({ words: 'epsilon, zeta' }, { agent: newQuotaEnv.agent })
+assert.equal((await state(newQuotaEnv)).counters.new, 1)
+const newQuotaAfter = await state(newQuotaEnv)
+assert.equal(newQuotaAfter.queue.includes('epsilon'), true)
+console.log('PASS quotas: reviews are uncapped, new words keep their own daily budget')
+
+// ── 42. QQ due push: a due review is asked in QQ, throttled ─────────────
+const pushDir = join(root, 'due-push')
+const pushStatePath = join(root, 'due-push-qq.json')
+writeFileSync(
+  pushStatePath,
+  JSON.stringify({
+    version: 1,
+    sessionId: 'session-qq',
+    ownerOpenId: 'OWNER_OPENID',
+    target: { scope: 'c2c', targetId: 'OWNER_OPENID' },
+    seenMessageIds: [],
+  }),
+)
+const pushConfig = {
+  qqStatePath: pushStatePath,
+  qqDuePushCooldownMinutes: 5,
+  qqDuePushMaxPerDay: 3,
+  qqDuePushFromHour: 0,
+  qqDuePushToHour: 24,
+}
+const pushCtx = {
+  sessionId: 'session-web',
+  sessions: [
+    { sessionId: 'session-web', updatedAt: Date.now(), projections: { values: { title: 'Web chat' } } },
+    { sessionId: 'session-qq', updatedAt: Date.now(), projections: { values: { title: 'QQ chat' } } },
+  ],
+  qqSend: true,
+}
+const pushSeed = freshEnv(pushDir, pushConfig, pushCtx)
+await pushSeed.tools.get('vocab_import').execute({ words: 'omega' }, { agent: pushSeed.agent })
+fireUser(pushSeed, 'm')
+fire(pushSeed, answerText('✅ omega = m'))
+await settle()
+const pushLedger = loadLedger(pushDir)
+pushLedger.words.omega.dueAt = Date.now() - 1_000
+pushLedger.words.omega.lastResultAt = Date.now() - 6_000
+pushLedger.loop = 'stopped'
+writeFileSync(join(pushDir, 'ledger.json'), JSON.stringify(pushLedger))
+const pushEnv = freshEnv(pushDir, pushConfig, pushCtx)
+await post(pushEnv, 'select', { sessionId: 'session-qq' })
+// The due-push timer is the second interval the plugin registers (the first is
+// the reminder).
+assert.ok(pushEnv.timerCallbacks.length >= 2, 'the due-push timer is registered')
+const dueTick = pushEnv.timerCallbacks[1]
+const pushesBefore = pushEnv.qqPushes.length
+dueTick()
+await new Promise((resolve) => setTimeout(resolve, 60))
+assert.equal(pushEnv.qqPushes.length, pushesBefore + 1, 'a due review is pushed to QQ once')
+assert.match(pushEnv.qqPushes[pushesBefore], /Q: omega/u, 'the push asks the first question')
+assert.match(pushEnv.qqPushes[pushesBefore], /到期/u, 'the push mentions the due count')
+const pushState = await state(pushEnv)
+assert.equal(pushState.loop, 'running', 'the pushed question starts the loop')
+assert.equal(pushState.duePush.countToday, 1)
+assert.equal(pushState.duePush.enabled, true)
+dueTick()
+await new Promise((resolve) => setTimeout(resolve, 40))
+assert.equal(pushEnv.qqPushes.length, pushesBefore + 1, 'no second push while the loop is running')
+// The panel switch turns it off.
+await post(pushEnv, 'settings', { qqDuePush: false })
+assert.equal((await state(pushEnv)).settings.qqDuePush, false)
+console.log('PASS due push: a due review is asked in QQ once, with a cooldown and an on/off switch')
 
 rmSync(root, { recursive: true, force: true })
 console.log('\nALL CHECKS PASSED')

@@ -51,6 +51,15 @@
 # client and dsh-qq-bot on the same AppID.
 #
 # qqApiBase overrides the QQ 开放平台 API host (default https://api.sgroup.qq.com).
+#
+# Three review tracks (v2.4.0): ✅ answers climb ladderMinutes (10m → 1d → 3d →
+# 7d → 14d → 30d), 🤔 answers have their own shorter fuzzyLadderMinutes (10m →
+# 4h → 1d → 3d), and ❌ answers retry after retryDelayMinutes. Only NEW words
+# have a daily quota (dailyNewLimit): reviews are never capped.
+#
+# qqDuePush*: proactive push — when review words are due and nobody is studying,
+# the first question is pushed to the QQ chat that last talked to the bot, at
+# most once per cooldown / maxPerDay times inside the local-hour window.
 - insert:
     - id: vocab-review
       name: dsh-vocab-review
@@ -67,13 +76,17 @@
         examLevel: cet4
         qqApiBase: https://api.sgroup.qq.com
         ladderMinutes: [10, 1440, 4320, 10080, 20160, 43200]
+        fuzzyLadderMinutes: [10, 240, 1440, 4320]
+        qqDuePushCooldownMinutes: 60
+        qqDuePushMaxPerDay: 3
+        qqDuePushFromHour: 8
+        qqDuePushToHour: 22
         highMultiplier: 0.7
         lowMultiplier: 1.6
         maxRecentErrors: 5
         startPrompt: 开始词汇复习
         continuePrompt: 继续复习
         dailyNewLimit: 20
-        dailyReviewLimit: 50
         dailyTotalLimit: 0
         dailyMinutesLimit: 0
         reminderMaxPerDay: 1
