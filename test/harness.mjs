@@ -1311,5 +1311,128 @@ await post(pushEnv, 'settings', { qqDuePush: false })
 assert.equal((await state(pushEnv)).settings.qqDuePush, false)
 console.log('PASS due push: a due review is asked in QQ once, with a cooldown and an on/off switch')
 
+// ── 43. Weekly coaching: digest → four lines → priority / important ──────
+const weeklyDir = join(root, 'weekly')
+const weeklyEnv = freshEnv(weeklyDir, { weeklyReview: true })
+await weeklyEnv.tools.get('vocab_import').execute(
+  { words: 'abandon, benefit, cautious, genuine' },
+  { agent: weeklyEnv.agent },
+)
+fireUser(weeklyEnv, 'x')
+fire(weeklyEnv, answerText('❌ abandon = 放弃'))
+await settle()
+fireUser(weeklyEnv, 'y')
+fire(weeklyEnv, answerText('🤔 benefit = 好处'))
+await settle()
+fireUser(weeklyEnv, 'z')
+fire(weeklyEnv, answerText('✅ cautious = 谨慎的'))
+await settle()
+const weeklyTool = weeklyEnv.tools.get('vocab_weekly_report')
+assert.ok(weeklyTool, 'the weekly report tool is registered')
+await post(weeklyEnv, 'stop')
+const weeklyToolResult = await weeklyTool.execute({}, { agent: weeklyEnv.agent })
+const digestText = String(weeklyToolResult.digest || weeklyToolResult.message || '')
+assert.match(digestText, /weekly review data|最近 7 天|period/u, 'the digest describes the period')
+assert.match(digestText, /candidate new words/u, 'the digest lists candidate new words')
+assert.match(digestText, /weak words/u, 'the digest lists weak words')
+assert.match(digestText, /FOCUS:/u, 'the digest names the FOCUS format')
+assert.equal((await state(weeklyEnv)).weekly.pending, true, 'asking for the report marks it pending')
+fire(
+  weeklyEnv,
+  answerText('LEVEL: CET-4 基础，词汇量约 2500\nFOCUS: genuine, cautious\nIMPORTANT: abandon, benefit\nADVICE: 每天 20 分钟，先过一遍高频词'),
+)
+await settle()
+const weeklyLedger = loadLedger(weeklyDir)
+assert.ok(weeklyLedger.weekly.report, 'the four lines are parsed into a stored report')
+assert.equal(weeklyLedger.weekly.report.level.includes('CET-4'), true)
+assert.deepEqual(weeklyLedger.weekly.report.focus, ['genuine', 'cautious'], 'focus words are kept in order')
+assert.deepEqual(weeklyLedger.weekly.report.important, ['abandon', 'benefit'], 'important words are kept in order')
+assert.equal(weeklyLedger.words.genuine.priority, true, 'focus new words get priority')
+assert.ok(weeklyLedger.words.genuine.priorityUntil > Date.now(), 'priority expires later')
+assert.equal(weeklyLedger.words.abandon.important, true, 'weak words can be marked important')
+assert.equal(Boolean(weeklyLedger.words.cautious.important), false, 'a clean word cannot be marked important')
+const weeklyState = await state(weeklyEnv)
+assert.equal(weeklyState.weekly.pending, false)
+assert.equal(weeklyState.weekly.priorityCount, 2)
+assert.equal(weeklyState.weekly.importantCount, 2)
+assert.ok(weeklyState.weekly.lastAt > 0)
+assert.equal(weeklyState.weekly.due, false, 'a fresh report is not due again yet')
+console.log('PASS weekly coaching: digest → LEVEL/FOCUS/IMPORTANT/ADVICE → priority + important marks')
+
+// ── 44. Important weak words come back sooner ───────────────────────────
+const boostDir = join(root, 'important-boost')
+const boostSeed = freshEnv(boostDir, { maxRepsPerDay: 0 })
+await boostSeed.tools.get('vocab_import').execute({ words: 'zulu' }, { agent: boostSeed.agent })
+fireUser(boostSeed, 'm')
+fire(boostSeed, answerText('✅ zulu = m'))
+await settle()
+const boostLedger = loadLedger(boostDir)
+const normalGap = Math.round((boostLedger.words.zulu.dueAt - boostLedger.words.zulu.lastResultAt) / 60_000)
+// Re-arm the word, mark it important, answer correctly again.
+boostLedger.words.zulu.dueAt = Date.now() - 1_000
+boostLedger.words.zulu.lastResultAt = Date.now() - 6_000
+boostLedger.words.zulu.important = true
+boostLedger.words.zulu.importantUntil = Date.now() + 7 * 86400_000
+writeFileSync(join(boostDir, 'ledger.json'), JSON.stringify(boostLedger))
+const boostEnv = freshEnv(boostDir, { maxRepsPerDay: 0 })
+assert.equal((await post(boostEnv, 'start')).ok, true)
+fireUser(boostEnv, 'm')
+fire(boostEnv, answerText('✅ zulu = m'))
+await settle()
+const boostedLedger = loadLedger(boostDir)
+const boostedGap = Math.round((boostedLedger.words.zulu.dueAt - boostedLedger.words.zulu.lastResultAt) / 60_000)
+// Without the important mark the 3-day rung would be 4320 × ease 1.05 ≈ 4536m;
+// the important factor 0.6 brings it to ≈ 2722m.
+assert.ok(
+  boostedGap > 2600 && boostedGap < 2850,
+  `an important word's 3-day rung shrinks by the 0.6 factor, got ${boostedGap}m`,
+)
+console.log(`PASS important boost: normal 1d rung ${normalGap}m, important 3d rung ${boostedGap}m (×0.6)`)
+
+// ── 45. Priority new words are introduced first ─────────────────────────
+const prioDir = join(root, 'priority-order')
+const prioSeed = freshEnv(prioDir, { queueSize: 4, newWordsPerBatch: 4 })
+await prioSeed.tools.get('vocab_import').execute({ words: 'one, two, three' }, { agent: prioSeed.agent })
+const prioLedger = loadLedger(prioDir)
+prioLedger.queue = []
+prioLedger.loop = 'stopped'
+prioLedger.words.three.priority = true
+prioLedger.words.three.priorityUntil = Date.now() + 7 * 86400_000
+writeFileSync(join(prioDir, 'ledger.json'), JSON.stringify(prioLedger))
+const prioStart = await post(freshEnv(prioDir, { queueSize: 4, newWordsPerBatch: 4 }), 'start')
+assert.equal(prioStart.ok, true)
+assert.equal(prioStart.value.queue[0], 'three', 'the priority new word is asked first')
+console.log('PASS priority: the weekly focus words are introduced before the rest')
+
+// ── 46. Weekly report fires on the timer once a week ────────────────────
+const autoDir = join(root, 'weekly-auto')
+const autoSeed = freshEnv(autoDir, { weeklyFromHour: 0, weeklyToHour: 24 })
+await autoSeed.tools.get('vocab_import').execute({ words: 'alpha, beta' }, { agent: autoSeed.agent })
+const autoLedger = loadLedger(autoDir)
+autoLedger.weekly.lastAt = Date.now() - 8 * 86400_000
+autoLedger.loop = 'stopped'
+writeFileSync(join(autoDir, 'ledger.json'), JSON.stringify(autoLedger))
+const autoEnv = freshEnv(autoDir, { weeklyFromHour: 0, weeklyToHour: 24 })
+assert.ok(autoEnv.timerCallbacks.length >= 3, 'the weekly timer is registered')
+const weeklyTick = autoEnv.timerCallbacks[2]
+const promptsBefore = autoEnv.prompts.length
+weeklyTick()
+await settle()
+assert.equal(autoEnv.prompts.length, promptsBefore + 1, 'a due weekly review prompts the model')
+assert.match(autoEnv.prompts[promptsBefore].request.content[0].text, /复盘/u)
+assert.equal((await state(autoEnv)).weekly.pending, true)
+fire(autoEnv, answerText('LEVEL: A2\nFOCUS: alpha\nADVICE: 保持每天复习'))
+await settle()
+const autoAfter = loadLedger(autoDir)
+assert.ok(autoAfter.weekly.report && autoAfter.weekly.report.level === 'A2')
+assert.deepEqual(autoAfter.weekly.report.focus, ['alpha'])
+assert.equal(autoAfter.words.alpha.priority, true)
+// A second tick right after a report must not ask again.
+const reportsBefore = autoAfter.weekly.reports.length
+weeklyTick()
+await settle()
+assert.equal(loadLedger(autoDir).weekly.reports.length, reportsBefore, 'no second weekly report in the same week')
+console.log('PASS weekly timer: one automatic report per week, then silence')
+
 rmSync(root, { recursive: true, force: true })
 console.log('\nALL CHECKS PASSED')

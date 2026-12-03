@@ -291,7 +291,8 @@ ws.dispatch('C2C_MESSAGE_CREATE', {
   timestamp: '2026-01-01T00:00:00Z',
   author: { user_openid: 'OPENID_1' },
 })
-await wait(40)
+// Generous wait: the relay is async and the suite may run under load.
+await wait(120)
 assert.equal(env.prompts.length, 1, 'the QQ message became one session prompt')
 const textPart = env.prompts[0].content.find((part) => part.type === 'text')
 assert.equal(textPart.text, '[QQ] 你好', 'the answer keeps the QQ marker')

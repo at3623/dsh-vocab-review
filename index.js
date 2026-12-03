@@ -82,6 +82,20 @@ const DEFAULTS = {
   qqDuePushMaxPerDay: 3,
   qqDuePushFromHour: 8,
   qqDuePushToHour: 22,
+  // Weekly coaching (v2.5.0): once a week the model reviews the week, evaluates
+  // the level, and plans which new words to prioritise and which wrong words to
+  // drill more often. The plugin computes the digest, the model only chooses.
+  weeklyReview: true,
+  weeklyFromHour: 9,
+  weeklyToHour: 21,
+  weeklyPrompt: '每周复盘',
+  weeklyFocusWords: 20,
+  weeklyImportantWords: 10,
+  priorityDays: 7,
+  importantDays: 8,
+  // An "important" weak word comes back sooner: its interval is multiplied by
+  // this factor while the weekly plan marks it.
+  importantIntervalFactor: 0.6,
   highMultiplier: 0.7,
   lowMultiplier: 1.6,
   maxRecentErrors: 5,
@@ -209,6 +223,15 @@ function resolveConfig(config) {
     qqDuePushMaxPerDay: clampInt(raw.qqDuePushMaxPerDay, 0, 20, DEFAULTS.qqDuePushMaxPerDay),
     qqDuePushFromHour: clampInt(raw.qqDuePushFromHour, 0, 23, DEFAULTS.qqDuePushFromHour),
     qqDuePushToHour: clampInt(raw.qqDuePushToHour, 0, 24, DEFAULTS.qqDuePushToHour),
+    weeklyReview: raw.weeklyReview === false ? false : DEFAULTS.weeklyReview,
+    weeklyFromHour: clampInt(raw.weeklyFromHour, 0, 23, DEFAULTS.weeklyFromHour),
+    weeklyToHour: clampInt(raw.weeklyToHour, 0, 24, DEFAULTS.weeklyToHour),
+    weeklyPrompt: typeof raw.weeklyPrompt === 'string' && raw.weeklyPrompt.trim() ? raw.weeklyPrompt.trim() : DEFAULTS.weeklyPrompt,
+    weeklyFocusWords: clampInt(raw.weeklyFocusWords, 1, 60, DEFAULTS.weeklyFocusWords),
+    weeklyImportantWords: clampInt(raw.weeklyImportantWords, 1, 40, DEFAULTS.weeklyImportantWords),
+    priorityDays: clampInt(raw.priorityDays, 1, 30, DEFAULTS.priorityDays),
+    importantDays: clampInt(raw.importantDays, 1, 30, DEFAULTS.importantDays),
+    importantIntervalFactor: clampNum(raw.importantIntervalFactor, 0.2, 1, DEFAULTS.importantIntervalFactor),
     highMultiplier: clampNum(raw.highMultiplier, 0.1, 3, DEFAULTS.highMultiplier),
     lowMultiplier: clampNum(raw.lowMultiplier, 0.5, 5, DEFAULTS.lowMultiplier),
     maxRecentErrors: clampInt(raw.maxRecentErrors, 1, 20, DEFAULTS.maxRecentErrors),
@@ -401,6 +424,14 @@ export function apply(ctx, config) {
       duePushAt: null,
       duePushCount: 0,
       duePushCountDate: '',
+      weekly: {
+        lastAt: null,
+        pendingAt: null,
+        pendingSessionId: '',
+        lastAttemptAt: null,
+        report: null,
+        reports: [],
+      },
       qqLastSendAt: null,
       qqError: '',
       qqTarget: null,
@@ -439,6 +470,10 @@ export function apply(ctx, config) {
       tier: inferTier(value),
       streak: Number.isFinite(value.streak) ? value.streak : 0,
       fuzzyStreak: Number.isFinite(value.fuzzyStreak) ? value.fuzzyStreak : 0,
+      priority: value.priority === true,
+      priorityUntil: Number.isFinite(value.priorityUntil) ? value.priorityUntil : 0,
+      important: value.important === true,
+      importantUntil: Number.isFinite(value.importantUntil) ? value.importantUntil : 0,
       source: value.source === 'article' ? 'article' : value.source === 'exam' ? 'exam' : 'list',
     }
   }
@@ -503,6 +538,12 @@ export function apply(ctx, config) {
         if (Number.isFinite(parsed.duePushAt)) next.duePushAt = parsed.duePushAt
         if (Number.isFinite(parsed.duePushCount)) next.duePushCount = parsed.duePushCount
         if (typeof parsed.duePushCountDate === 'string') next.duePushCountDate = parsed.duePushCountDate
+        if (parsed.weekly && typeof parsed.weekly === 'object') {
+          if (Number.isFinite(parsed.weekly.lastAt)) next.weekly.lastAt = parsed.weekly.lastAt
+          if (Number.isFinite(parsed.weekly.lastAttemptAt)) next.weekly.lastAttemptAt = parsed.weekly.lastAttemptAt
+          if (parsed.weekly.report && typeof parsed.weekly.report === 'object') next.weekly.report = parsed.weekly.report
+          if (Array.isArray(parsed.weekly.reports)) next.weekly.reports = parsed.weekly.reports.slice(-8)
+        }
         if (Number.isFinite(parsed.qqLastSendAt)) next.qqLastSendAt = parsed.qqLastSendAt
         if (typeof parsed.qqError === 'string') next.qqError = parsed.qqError
         if (parsed.qqTarget && typeof parsed.qqTarget === 'object' && typeof parsed.qqTarget.id === 'string') {
@@ -887,6 +928,7 @@ export function apply(ctx, config) {
   const QQ_STOP = /^(?:停止|暂停|结束|stop|pause)[\s!！。.]*$/iu
   const QQ_STATS = /^(?:统计|状态|进度|stats|status)[\s!！。.]*$/iu
   const QQ_RESET = /^(?:重置进度|重置复习|重置|清除进度|reset)[\s!！。.]*$/iu
+  const QQ_WEEKLY = /^(?:周报|周复盘|复盘|weekly|report)[\s!！。.]*$/iu
 
   async function handleQqCommand(text, message) {
     const raw = String(text || '').trim()
@@ -938,10 +980,23 @@ export function apply(ctx, config) {
       )
       return true
     }
+    if (QQ_WEEKLY.test(command)) {
+      const result = requestWeeklyReport(true)
+      const reason =
+        result.error === 'review-running'
+          ? '先回「停止」结束当前复习，再生成周报。'
+          : result.error === 'no-session'
+            ? '还没有可用的对话，先在 DSH 网页里选一个会话。'
+            : result.error === 'pending'
+              ? '周报正在生成，稍等一下。'
+              : '暂时无法生成周报。'
+      await sendToQqChat(message, result.ok ? '📊 正在生成本周复盘，稍后把结果推给你。' : reason)
+      return true
+    }
     if (/^(?:help|\?|命令|帮助)$/iu.test(command)) {
       await sendToQqChat(
         message,
-        '可用命令：/start 开始背单词 · /stats 统计 · /stop 停止 · /reset 重置进度 · /help 帮助。也可以直接发图片导入单词，发中文「开始背单词 / 统计 / 停止」同样有效。',
+        '可用命令：/start 开始背单词 · /stats 统计 · /stop 停止 · /weekly 本周复盘 · /reset 重置进度 · /help 帮助。也可以直接发图片导入单词，发中文「开始背单词 / 统计 / 停止 / 周报」同样有效。',
       )
       return true
     }
@@ -1202,9 +1257,21 @@ export function apply(ctx, config) {
     return best
   }
 
+  // The weekly plan marks a few words: "important" weak words come back sooner
+  // (interval × importantIntervalFactor) and "priority" new words are introduced
+  // before the rest of their batch.
+  function isImportant(word, now = Date.now()) {
+    return word.important === true && Number(word.importantUntil) > now
+  }
+
+  function isPriority(word, now = Date.now()) {
+    return word.priority === true && Number(word.priorityUntil) > now
+  }
+
   function intervalAt(ladder, index, word) {
     const rung = Math.min(Math.max(0, Math.trunc(Number.isFinite(index) ? index : 0)), ladder.length - 1)
-    const minutes = ladder[rung] * frequencyMultiplier(word.freq, cfg) * clampEase(word.ease)
+    const boost = isImportant(word) ? cfg.importantIntervalFactor : 1
+    const minutes = ladder[rung] * frequencyMultiplier(word.freq, cfg) * clampEase(word.ease) * boost
     return Math.max(60_000, Math.round(minutes * 60_000))
   }
 
@@ -1257,10 +1324,14 @@ export function apply(ctx, config) {
       reviewsByTier[tier].push(word)
     }
     for (const tier of ['wrong', 'fuzzy', 'ok']) {
-      reviewsByTier[tier].sort((a, b) => a.dueAt - b.dueAt || (b.errors || 0) - (a.errors || 0))
+      reviewsByTier[tier].sort(
+        (a, b) => Number(isImportant(b)) - Number(isImportant(a)) || a.dueAt - b.dueAt || (b.errors || 0) - (a.errors || 0),
+      )
     }
     const reviews = [...reviewsByTier.wrong, ...reviewsByTier.fuzzy, ...reviewsByTier.ok]
-    const fresh = dueNew.sort((a, b) => a.dueAt - b.dueAt)
+    const fresh = dueNew.sort(
+      (a, b) => Number(isPriority(b)) - Number(isPriority(a)) || a.dueAt - b.dueAt,
+    )
     const newQuota = Math.min(cfg.newWordsPerBatch, cfg.queueSize)
     const picked = []
     const seen = new Set()
@@ -1721,6 +1792,10 @@ export function apply(ctx, config) {
         tier: 'new',
         streak: 0,
         fuzzyStreak: 0,
+        priority: false,
+        priorityUntil: 0,
+        important: false,
+        importantUntil: 0,
         source: article ? 'article' : 'list',
       }
     }
@@ -1779,6 +1854,10 @@ export function apply(ctx, config) {
           tier: 'new',
           streak: 0,
           fuzzyStreak: 0,
+          priority: false,
+          priorityUntil: 0,
+          important: false,
+          importantUntil: 0,
           source: 'exam',
         }
       }
@@ -1948,7 +2027,14 @@ export function apply(ctx, config) {
         required: false,
         text: () => queueText(agent.id),
       })
+      const disposeWeekly = systemPrompt.context({
+        name: 'vocab-review-weekly',
+        order: 901,
+        required: false,
+        text: () => weeklyText(agent.id),
+      })
       return () => {
+        disposeWeekly()
         disposeContext()
         disposeSection()
       }
@@ -2000,6 +2086,14 @@ export function apply(ctx, config) {
     const sessionId = session && typeof session.id === 'string' ? session.id : undefined
     const routed = routedSessionId()
     if (routed && sessionId && sessionId !== routed) return
+    // A pending weekly report is answered in prose, not with grade lines.
+    if (state.weekly.pendingAt && sessionId && sessionId === state.weekly.pendingSessionId) {
+      const weekly = parseWeeklyReport(text)
+      if (weekly) {
+        applyWeeklyReport(weekly, sessionId)
+        return
+      }
+    }
     let recorded = false
     for (const line of text.split(/\r?\n/)) {
       const grade = parseGradeLine(line)
@@ -2295,6 +2389,34 @@ export function apply(ctx, config) {
     `${PLUGIN}: vocab_stats tool`,
   )
 
+  ctx.effect(
+    () => ctx.tools.register({
+      name: 'vocab_weekly_report',
+      description:
+        'Weekly coaching: returns the last-7-days digest plus the candidate lists for next week (FOCUS = new words worth learning first, IMPORTANT = weak words to drill more often). Call it when the user asks for a weekly review, a level evaluation or a study plan. After the tool result, reply with exactly four lines and nothing else: "LEVEL: ...", "FOCUS: word, word", "IMPORTANT: word, word", "ADVICE: ..." — only words from the candidate lists. The plugin parses those lines, marks the words (priority / important) and pushes the report.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      output: toolOutput,
+      async execute(_args, exec) {
+        if (state.loop === 'running') {
+          return { ok: false, message: 'The review loop is running: stop it first, then ask for the weekly report.' }
+        }
+        const target = routedSessionId() || selectedSessionId() || sessionIdOfAgent(exec && exec.agent) || ''
+        if (!state.weekly.pendingAt) {
+          state.weekly.pendingAt = Date.now()
+          state.weekly.pendingSessionId = target
+          saveLedger()
+        }
+        const digest = weeklyDigest()
+        return {
+          ok: true,
+          message: `${digest}\n\nNow reply with exactly the four lines above (LEVEL / FOCUS / IMPORTANT / ADVICE).`,
+          digest,
+        }
+      },
+    }),
+    `${PLUGIN}: vocab_weekly_report tool`,
+  )
+
   // ── Reminders (timestamp comparison, at most N per day) ──────────────────
   function checkReminder() {
     if (settings.reminderMaxPerDay <= 0) return
@@ -2379,6 +2501,245 @@ export function apply(ctx, config) {
   }
 
   ctx.effect(() => ctx.timer.interval(checkDuePush, REMINDER_TICK_MS), `${PLUGIN}: due-push timer`)
+
+  // ── Weekly coaching (v2.5.0) ─────────────────────────────────────────────
+  // Once a week the plugin hands the model a deterministic digest of the last
+  // seven days plus candidate lists, and the model answers with four lines:
+  // LEVEL / FOCUS / IMPORTANT / ADVICE. The plugin validates the words, marks
+  // them, and pushes the report to QQ. The model never sees raw ledger control:
+  // it can only choose among words the plugin offers.
+  const WEEKLY_INTERVAL_MS = 7 * 86400_000
+  const WEEKLY_PENDING_TIMEOUT_MS = 15 * 60_000
+  let weeklyPromptToken = 0
+
+  function weeklyPeriodStats() {
+    const days = []
+    const history = Array.isArray(state.history) ? state.history : []
+    for (const day of history.slice(-7)) {
+      days.push({ date: day.date, asked: day.asked || 0, errors: day.errors || 0, fuzzy: day.fuzzy || 0 })
+    }
+    days.push({
+      date: todayKey(),
+      asked: state.dailyCounters.total || 0,
+      errors: state.dailyCounters.errors || 0,
+      fuzzy: state.dailyCounters.fuzzy || 0,
+    })
+    const asked = days.reduce((sum, day) => sum + day.asked, 0)
+    const errors = days.reduce((sum, day) => sum + day.errors, 0)
+    const fuzzy = days.reduce((sum, day) => sum + day.fuzzy, 0)
+    const activeDays = days.filter((day) => day.asked > 0).length
+    return { days, asked, errors, fuzzy, activeDays }
+  }
+
+  function weeklyCandidates() {
+    const all = entries()
+    const fresh = all
+      .filter((word) => isNewWord(word))
+      .sort((a, b) => {
+        const weight = (word) => (word.freq === 'high' ? 2 : word.source === 'exam' ? 1 : 0)
+        return weight(b) - weight(a) || a.createdAt - b.createdAt
+      })
+      .slice(0, 30)
+      .map((word) => word.word)
+    const weak = all
+      .filter((word) => word.errors > 0 || word.fuzzy > 0)
+      .sort((a, b) => b.errors - a.errors || b.fuzzy - a.fuzzy || (b.lastErrorAt || 0) - (a.lastErrorAt || 0))
+      .slice(0, 25)
+      .map((word) => `${word.word}${word.meaning ? `(${word.meaning})` : ''}`)
+    return { fresh, weak }
+  }
+
+  function weeklyDigest() {
+    const stats = weeklyPeriodStats()
+    const all = entries()
+    const tiers = { wrong: 0, fuzzy: 0, ok: 0, new: 0 }
+    for (const word of all) {
+      const tier = isNewWord(word) ? 'new' : word.tier === 'wrong' || word.tier === 'fuzzy' ? word.tier : 'ok'
+      tiers[tier] += 1
+    }
+    const { fresh, weak } = weeklyCandidates()
+    const accuracy = stats.asked > 0 ? Math.round(((stats.asked - stats.errors - stats.fuzzy) / stats.asked) * 100) : 0
+    return [
+      '[weekly review data]',
+      `period: last 7 days — ${stats.asked} questions, ${stats.errors} wrong, ${stats.fuzzy} doubtful, ${stats.activeDays} active days, accuracy ≈ ${accuracy}%`,
+      `daily: ${stats.days.map((day) => `${day.date}:${day.asked}/${day.errors}`).join(' ')}`,
+      `ledger: ${all.length} words — new ${tiers.new}, correct track ${tiers.ok}, doubtful ${tiers.fuzzy}, wrong ${tiers.wrong}`,
+      `due now: ${dueNowList().length}`,
+      `candidate new words: ${fresh.join(', ') || '(none)'}`,
+      `weak words (errors/fuzzy): ${weak.join(', ') || '(none)'}`,
+      'Write the weekly report in the user\'s language as exactly these four lines and nothing else:',
+      'LEVEL: <one short evaluation of the current English level and what is weakest>',
+      `FOCUS: <up to ${cfg.weeklyFocusWords} words from the candidate list, comma separated>`,
+      `IMPORTANT: <up to ${cfg.weeklyImportantWords} words from the weak list that deserve more frequent review, comma separated>`,
+      'ADVICE: <one or two concrete sentences for next week>',
+    ].join('\n')
+  }
+
+  function weeklyActiveFor(agentId) {
+    return Boolean(state.weekly.pendingAt)
+      && typeof agentId === 'string'
+      && agentId !== ''
+      && agentId === state.weekly.pendingSessionId
+  }
+
+  function weeklyText(agentId) {
+    return weeklyActiveFor(agentId) ? weeklyDigest() : ''
+  }
+
+  function parseWeeklyReport(text) {
+    const pick = (re) => {
+      const match = re.exec(text)
+      return match && match[1] ? String(match[1]).trim() : ''
+    }
+    const level = pick(/^\s*LEVEL\s*[:：]\s*(.+)$/im)
+    const focusRaw = pick(/^\s*FOCUS\s*[:：]\s*(.+)$/im)
+    const importantRaw = pick(/^\s*IMPORTANT\s*[:：]\s*(.+)$/im)
+    const advice = pick(/^\s*ADVICE\s*[:：]\s*(.+)$/im)
+    if (!level && !focusRaw && !importantRaw) return null
+    const split = (raw) =>
+      raw
+        .split(/[,，、;；]+/u)
+        .map((item) => normalizeWord(item.split(/[（(]/u)[0]))
+        .filter(Boolean)
+    return { level, focus: split(focusRaw), important: split(importantRaw), advice, raw: String(text).slice(0, 2000) }
+  }
+
+  function weeklyQqText(report) {
+    const focus = report.focus.length > 0 ? report.focus.join(', ') : '（无）'
+    const important = report.important.length > 0 ? report.important.join(', ') : '（无）'
+    return [
+      '📊 本周复盘',
+      `水平：${report.level || '—'}`,
+      `下周优先新词：${focus}`,
+      `加强复习：${important}`,
+      report.advice ? `建议：${report.advice}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n')
+  }
+
+  function applyWeeklyReport(parsed, sessionId) {
+    const now = Date.now()
+    const focus = []
+    for (const key of parsed.focus) {
+      const word = state.words[key]
+      if (!word) continue
+      word.priority = true
+      word.priorityUntil = now + cfg.priorityDays * 86400_000
+      focus.push(key)
+      if (focus.length >= cfg.weeklyFocusWords) break
+    }
+    const important = []
+    for (const key of parsed.important) {
+      const word = state.words[key]
+      if (!word) continue
+      // Only words that actually failed or were doubtful can be "important".
+      if (!(word.errors > 0 || word.fuzzy > 0)) continue
+      word.important = true
+      word.importantUntil = now + cfg.importantDays * 86400_000
+      important.push(key)
+      if (important.length >= cfg.weeklyImportantWords) break
+    }
+    const stats = weeklyPeriodStats()
+    const report = {
+      at: now,
+      level: parsed.level.slice(0, 240),
+      advice: parsed.advice.slice(0, 400),
+      focus,
+      important,
+      asked: stats.asked,
+      errors: stats.errors,
+      fuzzy: stats.fuzzy,
+      activeDays: stats.activeDays,
+      raw: parsed.raw,
+      sessionId: typeof sessionId === 'string' ? sessionId : '',
+    }
+    state.weekly.lastAt = now
+    state.weekly.pendingAt = null
+    state.weekly.pendingSessionId = ''
+    state.weekly.report = report
+    state.weekly.reports = [...(state.weekly.reports || []), report].slice(-8)
+    markTick()
+    saveLedger()
+    ctx.logger?.info?.(
+      `${PLUGIN}: weekly report level=${report.level ? 'set' : 'none'} focus=${focus.length} important=${important.length}`,
+    )
+    if (qqMode()) qqPushText(weeklyQqText(report))
+    return report
+  }
+
+  function requestWeeklyReport(manual = false) {
+    const target = routedSessionId() || selectedSessionId() || ''
+    if (!target) return { ok: false, error: 'no-session' }
+    if (state.weekly.pendingAt) return { ok: false, error: 'pending', pendingAt: state.weekly.pendingAt }
+    if (state.loop === 'running') return { ok: false, error: 'review-running' }
+    const now = Date.now()
+    state.weekly.pendingAt = now
+    state.weekly.pendingSessionId = target
+    saveLedger()
+    const token = ++weeklyPromptToken
+    void Promise.resolve()
+      .then(() => {
+        if (token !== weeklyPromptToken) return
+        return ctx.sessionController.prompt(
+          {
+            requestId: `vocab-review-weekly-${randomUUID()}`,
+            sessionId: target,
+            mode: 'queue',
+            content: [{ type: 'text', text: cfg.weeklyPrompt }],
+          },
+          new AbortController().signal,
+        )
+      })
+      .catch((error) => {
+        state.weekly.pendingAt = null
+        state.weekly.pendingSessionId = ''
+        saveLedger()
+        ctx.logger?.warn?.(
+          `${PLUGIN}: weekly prompt failed: ${String(error && error.message ? error.message : error)}`,
+        )
+      })
+    return { ok: true, sessionId: target, manual }
+  }
+
+  function weeklyDue(now = Date.now()) {
+    if (state.weekly.lastAt && now - state.weekly.lastAt < WEEKLY_INTERVAL_MS) return false
+    if (!state.weekly.lastAt) {
+      const all = entries()
+      if (all.length === 0) return false
+      if (all.filter((word) => !isNewWord(word)).length < 10) return false
+      const first = all.reduce((min, word) => Math.min(min, Number(word.createdAt) || now), now)
+      if (now - first < WEEKLY_INTERVAL_MS) return false
+    }
+    return true
+  }
+
+  function checkWeekly() {
+    if (!cfg.weeklyReview) return
+    const now = Date.now()
+    if (state.weekly.pendingAt) {
+      if (now - state.weekly.pendingAt > WEEKLY_PENDING_TIMEOUT_MS) {
+        state.weekly.pendingAt = null
+        state.weekly.pendingSessionId = ''
+        state.weekly.lastAttemptAt = now
+        saveLedger()
+        ctx.logger?.warn?.(`${PLUGIN}: weekly report got no parseable reply; retrying next week`)
+      }
+      return
+    }
+    if (!weeklyDue(now)) return
+    if (state.loop === 'running') return
+    const hour = new Date(now).getHours()
+    if (cfg.weeklyToHour > cfg.weeklyFromHour && (hour < cfg.weeklyFromHour || hour >= cfg.weeklyToHour)) return
+    const target = routedSessionId() || selectedSessionId() || ''
+    if (!target) return
+    if (turnInFlightFor(target)) return
+    const result = requestWeeklyReport(false)
+    if (result.ok) ctx.logger?.info?.(`${PLUGIN}: weekly report requested in ${target}`)
+  }
+
+  ctx.effect(() => ctx.timer.interval(checkWeekly, REMINDER_TICK_MS), `${PLUGIN}: weekly timer`)
+  ctx.effect(() => ctx.timer.timeout(checkWeekly, 20_000), `${PLUGIN}: weekly startup check`)
 
   // ── Strong-pause Stop (req. 8) ───────────────────────────────────────────
   // Same cancellation sequence as dsh-interrupt-button: cancel the selected
@@ -2629,6 +2990,17 @@ export function apply(ctx, config) {
         countToday: settings.remindCountDate === todayKey() ? settings.remindCount : 0,
         maxPerDay: settings.reminderMaxPerDay,
       },
+      weekly: {
+        lastAt: state.weekly.lastAt,
+        nextAt: state.weekly.lastAt ? state.weekly.lastAt + 7 * 86400_000 : null,
+        pending: Boolean(state.weekly.pendingAt),
+        pendingAt: state.weekly.pendingAt,
+        due: weeklyDue(),
+        report: state.weekly.report || null,
+        reports: (state.weekly.reports || []).slice(-3),
+        priorityCount: all.filter((word) => isPriority(word)).length,
+        importantCount: all.filter((word) => isImportant(word)).length,
+      },
       updatedAt: state.updatedAt,
     }
   }
@@ -2731,6 +3103,10 @@ export function apply(ctx, config) {
       word.tier = 'new'
       word.streak = 0
       word.fuzzyStreak = 0
+      word.priority = false
+      word.priorityUntil = 0
+      word.important = false
+      word.importantUntil = 0
       word.lastAskedAt = null
       word.lastResultAt = null
       word.lastErrorAt = null
@@ -2746,6 +3122,14 @@ export function apply(ctx, config) {
     state.dailyCounters = freshCounters()
     state.loop = 'stopped'
     state.idleReason = null
+    state.weekly = {
+      lastAt: null,
+      pendingAt: null,
+      pendingSessionId: '',
+      lastAttemptAt: null,
+      report: null,
+      reports: [],
+    }
     markTick()
     saveLedger()
     return { ok: true, words: count }
@@ -3123,6 +3507,24 @@ export function apply(ctx, config) {
                 quota: result.quota || null,
               },
             })
+            return
+          }
+          if (req.method === 'POST' && action === 'weekly/run') {
+            const result = requestWeeklyReport(true)
+            if (!result.ok) {
+              const messages = {
+                'no-session': 'Select a conversation first: the weekly report is written in it.',
+                pending: 'A weekly report is already being generated.',
+                'review-running': 'Stop the review loop first, then generate the weekly report.',
+              }
+              writeJson(res, 200, {
+                ok: false,
+                error: { code: result.error, message: messages[result.error] || result.error },
+                value: await stateWithSessions(),
+              })
+              return
+            }
+            writeJson(res, 200, { ok: true, value: { ...(await stateWithSessions()), weeklyRequest: result } })
             return
           }
           if (req.method === 'POST' && action === 'words/reset') {

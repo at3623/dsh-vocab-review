@@ -60,6 +60,18 @@ window.__ModuleLoader__.load({
       tierFuzzy: 'doubtful',
       tierOk: 'known',
       tierNew: 'new',
+      weeklyTitle: 'Weekly review',
+      weeklyNone: 'No weekly review yet — generate one after a few days of study.',
+      weeklyPending: 'Generating the weekly review…',
+      weeklyWorking: 'Generating…',
+      weeklyRun: 'Generate weekly review',
+      weeklyLevel: 'Level',
+      weeklyFocus: 'Focus words',
+      weeklyImportant: 'Reinforce',
+      weeklyAdvice: 'Advice',
+      weeklyPriority: 'priority words',
+      weeklyImportantCount: 'reinforced words',
+      weeklyStopFirst: 'Stop the review loop first, then generate the weekly review.',
       unlimited: '0 = unlimited',
       save: 'Save',
       saved: 'Saved',
@@ -167,6 +179,18 @@ window.__ModuleLoader__.load({
       tierFuzzy: '存疑',
       tierOk: '对',
       tierNew: '新词',
+      weeklyTitle: '本周复盘',
+      weeklyNone: '还没有周报：学几天后点「生成本周复盘」。',
+      weeklyPending: '正在生成本周复盘…',
+      weeklyWorking: '生成中…',
+      weeklyRun: '生成本周复盘',
+      weeklyLevel: '水平',
+      weeklyFocus: '下周重点新词',
+      weeklyImportant: '加强复习',
+      weeklyAdvice: '建议',
+      weeklyPriority: '优先新词',
+      weeklyImportantCount: '加强词',
+      weeklyStopFirst: '先停止当前复习，再生成周报。',
       unlimited: '0 = 不限制',
       save: '保存',
       saved: '已保存',
@@ -512,6 +536,7 @@ window.__ModuleLoader__.load({
       const [wordBusy, setWordBusy] = React.useState('')
       const [qqDraft, setQqDraft] = React.useState({ appId: '', secret: '', apiBase: '' })
       const [qqBuiltinBusy, setQqBuiltinBusy] = React.useState(false)
+      const [weeklyBusy, setWeeklyBusy] = React.useState(false)
       useLocaleRevision()
       const t = clientCtx && clientCtx.locale ? clientCtx.locale.bind(NS) : (key) => key
 
@@ -701,6 +726,28 @@ window.__ModuleLoader__.load({
           .finally(() => setWordBusy(''))
       }
 
+      // Weekly coaching: ask the plugin to generate this week's report. The
+      // model writes LEVEL / FOCUS / IMPORTANT / ADVICE and the plugin applies it.
+      const runWeekly = () => {
+        if (weeklyBusy) return
+        setWeeklyBusy(true)
+        setActionError('')
+        api('weekly/run', { method: 'POST' })
+          .then(publish)
+          .catch((cause) => {
+            const code = cause && cause.code
+            if (cause && cause.value) publish(cause.value)
+            setActionError(
+              code === 'pending'
+                ? t('weeklyPending')
+                : code === 'review-running'
+                  ? t('weeklyStopFirst')
+                  : String(cause && cause.message ? cause.message : cause),
+            )
+          })
+          .finally(() => setWeeklyBusy(false))
+      }
+
       const exportWords = (format) => {
         try {
           const name = format === 'csv' ? 'vocab-weak.csv' : format === 'json' ? 'vocab-weak.json' : 'vocab-weak.txt'
@@ -720,6 +767,7 @@ window.__ModuleLoader__.load({
       const wrong = snapshot ? snapshot.wrongCount : 0
       const total = snapshot ? snapshot.total : 0
       const dueTiers = snapshot && snapshot.dueTiers ? snapshot.dueTiers : { wrong: 0, fuzzy: 0, ok: 0, new: 0 }
+      const weekly = snapshot ? snapshot.weekly : null
       const loop = snapshot ? snapshot.loop : 'idle'
       const running = loop === 'running'
       const turnInFlight = Boolean(snapshot && snapshot.turnInFlight)
@@ -885,6 +933,52 @@ window.__ModuleLoader__.load({
             { className: 'vr-counters' },
             `${t('dueTracks')}: ${t('tierWrong')} ${dueTiers.wrong} · ${t('tierFuzzy')} ${dueTiers.fuzzy} · ${t('tierOk')} ${dueTiers.ok} · ${t('tierNew')} ${dueTiers.new}`,
           ),
+          weekly
+            ? h(
+                'div',
+                { className: 'vr-weekly' },
+                h(
+                  'div',
+                  { className: 'vr-section-title' },
+                  `${t('weeklyTitle')}${weekly.lastAt ? ` · ${clockText(weekly.lastAt)}` : ''}`,
+                ),
+                weekly.pending
+                  ? h('div', { className: 'vr-hint' }, t('weeklyPending'))
+                  : weekly.report
+                    ? h(
+                        'div',
+                        { className: 'vr-weekly-body' },
+                        weekly.report.level ? h('div', null, `${t('weeklyLevel')}: ${weekly.report.level}`) : null,
+                        weekly.report.focus && weekly.report.focus.length > 0
+                          ? h('div', null, `${t('weeklyFocus')}: ${weekly.report.focus.join(', ')}`)
+                          : null,
+                        weekly.report.important && weekly.report.important.length > 0
+                          ? h('div', null, `${t('weeklyImportant')}: ${weekly.report.important.join(', ')}`)
+                          : null,
+                        weekly.report.advice ? h('div', null, `${t('weeklyAdvice')}: ${weekly.report.advice}`) : null,
+                        h(
+                          'div',
+                          { className: 'vr-hint' },
+                          `${t('weeklyPriority')} ${weekly.priorityCount || 0} · ${t('weeklyImportantCount')} ${weekly.importantCount || 0}`,
+                        ),
+                      )
+                    : h('div', { className: 'vr-hint' }, t('weeklyNone')),
+                h(
+                  'div',
+                  { className: 'vr-save-row' },
+                  h(
+                    'button',
+                    {
+                      className: 'vr-mini',
+                      type: 'button',
+                      onClick: runWeekly,
+                      disabled: weeklyBusy || Boolean(weekly.pending) || running,
+                    },
+                    weeklyBusy || weekly.pending ? t('weeklyWorking') : t('weeklyRun'),
+                  ),
+                ),
+              )
+            : null,
           quota ? h('div', { className: 'vr-quota', role: 'status' }, quota.message) : null,
           !running && idleReason && idleReason.kind === 'no-due'
             ? h(

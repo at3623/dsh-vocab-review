@@ -57,6 +57,12 @@
 # 4h → 1d → 3d), and ❌ answers retry after retryDelayMinutes. Only NEW words
 # have a daily quota (dailyNewLimit): reviews are never capped.
 #
+# weeklyReview (v2.5.0): once a week the model gets a 7-day digest plus candidate
+# lists and answers with LEVEL / FOCUS / IMPORTANT / ADVICE. FOCUS new words are
+# introduced first for priorityDays; IMPORTANT weak words keep a shorter interval
+# (interval × importantIntervalFactor) for importantDays. Only words the plugin
+# offers can be chosen; unknown or clean words are ignored.
+#
 # qqDuePush*: proactive push — when review words are due and nobody is studying,
 # the first question is pushed to the QQ chat that last talked to the bot, at
 # most once per cooldown / maxPerDay times inside the local-hour window.
@@ -81,6 +87,14 @@
         qqDuePushMaxPerDay: 3
         qqDuePushFromHour: 8
         qqDuePushToHour: 22
+        weeklyReview: true
+        weeklyFromHour: 9
+        weeklyToHour: 21
+        weeklyFocusWords: 20
+        weeklyImportantWords: 10
+        priorityDays: 7
+        importantDays: 8
+        importantIntervalFactor: 0.6
         highMultiplier: 0.7
         lowMultiplier: 1.6
         maxRecentErrors: 5
