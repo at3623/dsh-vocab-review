@@ -174,6 +174,8 @@ ADVICE: <下周的具体建议>
 - **手动**：面板「本周复盘」卡片里的 **生成本周复盘** 按钮；QQ 里发 `/weekly`（或「周报 / 复盘」）；
 - 模型侧工具：`vocab_weekly_report`（返回 digest 并要求四行格式，也用于用户直接问「我英语水平怎么样」的场景）。
 
+错词专项也支持 `/wrong` 命令，详见下面「错词专项复习」。
+
 ```text
 📊 本周复盘
 水平：CET-4 基础，词汇量约 2500
@@ -232,6 +234,21 @@ ADVICE: <下周的具体建议>
   - **Anki**（`word<TAB>meaning<TAB>dsh-vocab` 的 TSV，Anki 里按 Tab 分隔导入即可）。
 
 面板还会显示**近 7 天趋势**（每天「题/错」）和一行「上次导入」摘要（导入了多少、跳过多少基础词/超纲词；如果解析出的词明显偏少会提示改用文字词表）。
+
+### 错词专项复习（v2.6.0）
+
+错词一直在复习系统里（答错进「错」轨道：5 分钟 → 10 分钟 → 1 天，再往后走正确阶梯），v2.6.0 又加了一个**专门的错词一过**入口：
+
+- **面板**：薄弱词区标题旁的 **复习错词** 按钮；
+- **QQ**：发 `/wrong`（或「复习错词 / 错词专项」）；
+- **模型工具**：`vocab_review_wrong`（用户说"复习一下错词"时调用）。
+
+这一遍的行为和普通复习不同：
+
+- 只问**当前在「错」轨道**的词（按错误次数从多到少），**完全不碰新词**，也不占用每日新词额度；
+- **忽略 dueAt**：不等 5 分钟，现在就把错词过一遍（这正是"专项"的意义）；
+- 同一个词在一遍里**只问一次**（答错了也不会立刻重问，交给正常轨道去排期），并受 `maxRepsPerDay`（默认 3 次/天）保护；
+- 一遍结束后：错词池空了就说「错词专项完成：过了一遍 N 个错词，错词池已清空」；还有剩余（当天次数已满）就说明天再练。面板会显示「错词专项完成」。
 
 ### 重置复习进度（v2.2.0）
 
@@ -317,7 +334,7 @@ ADVICE: <下周的具体建议>
 1. 到 [q.qq.com](https://q.qq.com) 创建机器人，拿到 **AppID / AppSecret**；开通「私聊消息」和/或「群@消息」权限，把你自己加进沙箱成员（没上线前只有沙箱成员能聊）。
 2. DSH 侧栏 **单词复习** 面板 → 展开「内置 QQ 机器人」→ 填 AppID / AppSecret（接口地址默认 `https://api.sgroup.qq.com`）→ **保存并连接**。状态会依次变成「连接中 → 已连接」，AppSecret 只存本机 `settings.json`，面板只显示是否已保存。
 3. 在 QQ 里给机器人发一条消息（私聊直接发，群里 @ 它）。之后就能：
-   - 用 **快捷指令面板**：在 QQ 输入 `/` 会看到 `/start`（开始背单词复习）、`/stats`（查看到期与错词）、`/stop`（停止复习，队列保留）、`/help`（查看可用命令），点一下即可；直接打中文「开始背单词 / 统计 / 停止」效果相同，插件自己处理、不消耗模型轮次；
+   - 用 **快捷指令面板**：在 QQ 输入 `/` 会看到 `/start`（开始背单词复习）、`/stats`（查看到期与错词）、`/stop`（停止复习，队列保留）、`/reset`（重置进度）、`/help`（查看可用命令），另外可以直接发 `/wrong`（复习错词）和 `/weekly`（本周复盘），点一下即可；直接打中文「开始背单词 / 统计 / 停止」效果相同，插件自己处理、不消耗模型轮次；
    - **发图片**：有划线的单词表 → 导入划线词；没划线的文章 → 按考试高频词导入（这正是桥接模式做不到的）。**图片导入只入库、不自动开考**：识别结果回到 QQ 后，你再发「开始背单词」（或 `/start`）才开始出题，连发多张图也不会自动一轮轮问下去；
    - 直接回复答案 → 交给绑定会话里的模型批改 → 插件记录并推下一题；
    - 到期提醒、自动停下说明也会推到同一个 QQ 聊天。
@@ -425,7 +442,7 @@ npm test          # 4 个离线 harness
 npm run check     # 语法检查
 ```
 
-- `test/harness.mjs` —— 42 项：导入、✅/❌/🤔 记账、压缩注入、停止/继续、每日限额、面板改限额、每日提醒、跨天清零、重启持久化、QQ 通道、**自动续轮**、QQ 自动停下时推一条说明、**插件否决模型 ✅**、**模糊半档**、**🤔 后正常 ✅ 升档**、**薄弱词本 + 已掌握/重问/删除 + CSV 导出**、**ledger 版本守卫**、**「不知道」一律算错**、**短中文近义半会并记入词义池**、**文章导入（过滤基础词 + 拒收 `:out` 超纲词 + 限流 + 不自动开始）**、**文章导入边界（全是基础词 / 已有词）**、**考试范围（单次指定考试、`:out` 拒收、`examLevel` 默认值）**、**难度因子 ease**、**CSV/JSON/Anki 三种导出**、**每日历史**、**诊断字段与上次导入**、**1500 词性能**、**划线图附带 `extra` 高频词（过滤 + 限量 + 来源标记）**、**`includeHighFreq:false` 只收划线词**、**HTTP 路由的 connection 信任检查**、**阶梯曲线（首次答对直接 1 天 → 3 天 → 7 天+；答错 5 分钟；重学先 10 分钟）**、**不会提前问到期的词**、**`<system-reminder>` 不再误否决 ✅**、**重置进度（需确认、保留词义）**、**每日次数上限 maxRepsPerDay**、**复习积压时每批仍给新词留位**、**三档独立轨道（❌ 5 分钟 / 🤔 10 分钟→4 小时 / ✅ 1 天→3 天）**、**复习不设每日额度、新词额度独立**、**QQ 到期自动推送提问（冷却 + 开关）**、**每周复盘（digest → LEVEL/FOCUS/IMPORTANT/ADVICE、priority/important 标记、IMPORTANT 间隔 ×0.6、优先新词先问、每周只自动生成一次）**。
+- `test/harness.mjs` —— 48 项：导入、✅/❌/🤔 记账、压缩注入、停止/继续、每日限额、面板改限额、每日提醒、跨天清零、重启持久化、QQ 通道、**自动续轮**、QQ 自动停下时推一条说明、**插件否决模型 ✅**、**模糊半档**、**🤔 后正常 ✅ 升档**、**薄弱词本 + 已掌握/重问/删除 + CSV 导出**、**ledger 版本守卫**、**「不知道」一律算错**、**短中文近义半会并记入词义池**、**文章导入（过滤基础词 + 拒收 `:out` 超纲词 + 限流 + 不自动开始）**、**文章导入边界（全是基础词 / 已有词）**、**考试范围（单次指定考试、`:out` 拒收、`examLevel` 默认值）**、**难度因子 ease**、**CSV/JSON/Anki 三种导出**、**每日历史**、**诊断字段与上次导入**、**1500 词性能**、**划线图附带 `extra` 高频词（过滤 + 限量 + 来源标记）**、**`includeHighFreq:false` 只收划线词**、**HTTP 路由的 connection 信任检查**、**阶梯曲线（首次答对直接 1 天 → 3 天 → 7 天+；答错 5 分钟；重学先 10 分钟）**、**不会提前问到期的词**、**`<system-reminder>` 不再误否决 ✅**、**重置进度（需确认、保留词义）**、**每日次数上限 maxRepsPerDay**、**复习积压时每批仍给新词留位**、**三档独立轨道（❌ 5 分钟 / 🤔 10 分钟→4 小时 / ✅ 1 天→3 天）**、**复习不设每日额度、新词额度独立**、**QQ 到期自动推送提问（冷却 + 开关）**、**每周复盘（digest → LEVEL/FOCUS/IMPORTANT/ADVICE、priority/important 标记、IMPORTANT 间隔 ×0.6、优先新词先问、每周只自动生成一次）**、**错词专项（只问错词池、忽略 dueAt、不占新词额度、一遍只问一次、错词池清空后结束）**。
 - `test/qq-builtin.mjs` —— 内置 QQ 的离线联调（假网关 + 假 HTTP）：token→gateway→identify、心跳、入境文字→会话提示→回传、入境图片→图片块、命令「开始背单词」直接推题、答题批改后推下一题、`/start /stats /stop /reset /help` 命令面板、消息去重、断线/禁用状态、**限流后按冷却时间重试而不是猛刷 `/gateway`**、**token 与网关地址缓存复用**、**会话失效丢弃网关缓存**。
 - `test/sessions-stop.mjs` —— 对话列表/选择持久化/路由、强暂停、归档回落。
 - `test/client-load-check.mjs` —— 用 mock loader 跑一遍 Client 半边，确认侧栏与面板注册。
@@ -747,7 +764,7 @@ It is silent: no prompt, no `steer`, no fake transcript message. Afterwards the 
 ## Verification
 
 - `npm test` — runs the four offline harnesses below.
-- `node test/harness.mjs` — Host harness: 3-word import, ✅/❌ ledger updates, compact injection, loop Pause (no prompt, queue kept), Start resume without double-counting, `dailyTotalLimit=5`, live settings edits, once-per-day reminder, date rollover, reload persistence, the QQ channel (binding discovery, Start pushes `Q:` through `send_qq_message` without prompting the web session, QQ-graded answer recorded, next question pushed only after that turn ends), continuous review (with `queueSize: 2` the loop still asks all 5 due words, then goes `idle` with a `no-due` reason), the QQ idle note, **the plugin veto (a model `✅` with a different meaning is scheduled as wrong)**, **the fuzzy half-step**, **a fuzzy followed by a matching ✅ advancing the ladder**, **the weak-word book plus Known/Ask again/Remove and the CSV export**, **the ledger schema guard**, **"不知道" being wrong even when the model says `✅`**, **a half-matched rewording graded half-known and joining the gloss pool**, **the article import (basic words filtered, `:out` refused, batch capped, loop waiting for Start, protocol updated)**, **the article edge cases (all-basic list, already-known words)**, **the exam scope (per-call exam level, `:out` refusal, `examLevel` as the default)**, **the ease factor**, **CSV/JSON/Anki exports**, **the daily history**, **diagnostics + last import**, **the 1500-word performance check**, **exam high-frequency `extra` words on a worksheet import (filtered, capped, source `exam`)**, **`includeHighFreq: false` importing underlined words only**, **the connection trust fence on the HTTP routes**, **the ladder curve (a clean first ✅ waits 1d → 3d → 7d+, a ❌ retries in 5m, a relearned word takes the 10m rung)**, **Start never pulling a word forward before its `dueAt`**, **`<system-reminder>` no longer vetoing a correct `✅`**, **reset progress (confirmation required, glosses kept)**, **the daily `maxRepsPerDay` cap**, and **a review backlog no longer starving never-asked words**, **three separate tracks (❌ 5m / 🤔 10m→4h / ✅ 1d→3d)**, **reviews uncapped while new words keep their own budget**, **the QQ due push (cooldown, single push, on/off switch)**, **weekly coaching (digest → LEVEL/FOCUS/IMPORTANT/ADVICE, priority and important marks, the 0.6 important interval factor, priority new words first, one automatic report per week)**, and **the important-mark interval boost**.
+- `node test/harness.mjs` — Host harness: 3-word import, ✅/❌ ledger updates, compact injection, loop Pause (no prompt, queue kept), Start resume without double-counting, `dailyTotalLimit=5`, live settings edits, once-per-day reminder, date rollover, reload persistence, the QQ channel (binding discovery, Start pushes `Q:` through `send_qq_message` without prompting the web session, QQ-graded answer recorded, next question pushed only after that turn ends), continuous review (with `queueSize: 2` the loop still asks all 5 due words, then goes `idle` with a `no-due` reason), the QQ idle note, **the plugin veto (a model `✅` with a different meaning is scheduled as wrong)**, **the fuzzy half-step**, **a fuzzy followed by a matching ✅ advancing the ladder**, **the weak-word book plus Known/Ask again/Remove and the CSV export**, **the ledger schema guard**, **"不知道" being wrong even when the model says `✅`**, **a half-matched rewording graded half-known and joining the gloss pool**, **the article import (basic words filtered, `:out` refused, batch capped, loop waiting for Start, protocol updated)**, **the article edge cases (all-basic list, already-known words)**, **the exam scope (per-call exam level, `:out` refusal, `examLevel` as the default)**, **the ease factor**, **CSV/JSON/Anki exports**, **the daily history**, **diagnostics + last import**, **the 1500-word performance check**, **exam high-frequency `extra` words on a worksheet import (filtered, capped, source `exam`)**, **`includeHighFreq: false` importing underlined words only**, **the connection trust fence on the HTTP routes**, **the ladder curve (a clean first ✅ waits 1d → 3d → 7d+, a ❌ retries in 5m, a relearned word takes the 10m rung)**, **Start never pulling a word forward before its `dueAt`**, **`<system-reminder>` no longer vetoing a correct `✅`**, **reset progress (confirmation required, glosses kept)**, **the daily `maxRepsPerDay` cap**, and **a review backlog no longer starving never-asked words**, **three separate tracks (❌ 5m / 🤔 10m→4h / ✅ 1d→3d)**, **reviews uncapped while new words keep their own budget**, **the QQ due push (cooldown, single push, on/off switch)**, **weekly coaching (digest → LEVEL/FOCUS/IMPORTANT/ADVICE, priority and important marks, the 0.6 important interval factor, priority new words first, one automatic report per week)**, **the important-mark interval boost**, **the wrong-word pass (only the wrong pool, dueAt ignored, no new-word quota, one pass per word, wrong-done idle reason)**, and **an empty wrong pool refusing politely**.
 - `node test/qq-builtin.mjs` — offline built-in QQ test with a fake gateway and fake HTTP: token → gateway → identify, heartbeat, inbound text → session prompt → relay, inbound image → image prompt block, 开始背单词 pushing `Q:` directly, grading round trip + next question, the `/start /stats /stop /reset /help` command panel, message deduplication, disconnect/disable status, **rate-limit parking with a retry time instead of hammering `/gateway`**, **cached token + gateway URL on reconnect**, and **an invalid session dropping the gateway cache**.
 - `node test/sessions-stop.mjs` — conversation list (titles, archived/subagent excluded), selection persisted in `settings.json` + reload, Start routed to the selected session, strong-pause Stop (cancel + jobs/terminals/subagents, silent, `turnInFlight` false), idle Stop no-op, archived-selection fallback.
 - `node test/client-load-check.mjs` — evaluates the Client bundle with a mocked module loader and asserts the sidebar/main registrations.

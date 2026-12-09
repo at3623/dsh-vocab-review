@@ -424,6 +424,7 @@ export function apply(ctx, config) {
       duePushAt: null,
       duePushCount: 0,
       duePushCountDate: '',
+      focus: null,
       weekly: {
         lastAt: null,
         pendingAt: null,
@@ -929,6 +930,7 @@ export function apply(ctx, config) {
   const QQ_STATS = /^(?:统计|状态|进度|stats|status)[\s!！。.]*$/iu
   const QQ_RESET = /^(?:重置进度|重置复习|重置|清除进度|reset)[\s!！。.]*$/iu
   const QQ_WEEKLY = /^(?:周报|周复盘|复盘|weekly|report)[\s!！。.]*$/iu
+  const QQ_WRONG = /^(?:复习错词|错词复习|错词专项|错词|wrong)[\s!！。.]*$/iu
 
   async function handleQqCommand(text, message) {
     const raw = String(text || '').trim()
@@ -993,10 +995,36 @@ export function apply(ctx, config) {
       await sendToQqChat(message, result.ok ? '📊 正在生成本周复盘，稍后把结果推给你。' : reason)
       return true
     }
+    if (QQ_WRONG.test(command)) {
+      const target = routedSessionId() || selectedSessionId() || ''
+      if (!target) {
+        await sendToQqChat(message, '还没有可用的对话：请先在 DSH 网页里打开或新建一个会话。')
+        return true
+      }
+      const pool = entries().filter((word) => word.tier === 'wrong' && !isNewWord(word)).length
+      const result = startWrongReview(target)
+      if (!result.ok) {
+        const text =
+          result.error === 'no-wrong'
+            ? '错词池是空的：先正常复习一轮，答错的词会自动进来。'
+            : result.error === 'no-session'
+              ? '还没有可用的对话，先在 DSH 网页里选一个会话。'
+              : result.quota && result.quota.message
+                ? result.quota.message
+                : '暂时无法开始错词复习。'
+        await sendToQqChat(message, text)
+        return true
+      }
+      const head = state.words[state.queue[0]]
+      if (head) {
+        await sendToQqChat(message, `🔁 错词专项开始：过一遍 ${pool} 个错词（不占新词额度）。第一题：Q: ${head.word}`)
+      }
+      return true
+    }
     if (/^(?:help|\?|命令|帮助)$/iu.test(command)) {
       await sendToQqChat(
         message,
-        '可用命令：/start 开始背单词 · /stats 统计 · /stop 停止 · /weekly 本周复盘 · /reset 重置进度 · /help 帮助。也可以直接发图片导入单词，发中文「开始背单词 / 统计 / 停止 / 周报」同样有效。',
+        '可用命令：/start 开始背单词 · /wrong 复习错词 · /stats 统计 · /stop 停止 · /weekly 本周复盘 · /reset 重置进度 · /help 帮助。也可以直接发图片导入单词，发中文「开始背单词 / 统计 / 停止 / 周报 / 复习错词」同样有效。',
       )
       return true
     }
@@ -1180,6 +1208,10 @@ export function apply(ctx, config) {
       word.reps = 0
     }
     word.reps = (word.reps || 0) + 1
+    if (state.focus && state.focus.mode === 'wrong') {
+      if (!Array.isArray(state.focus.asked)) state.focus.asked = []
+      if (!state.focus.asked.includes(word.word)) state.focus.asked.push(word.word)
+    }
     word.lastAskedAt = Date.now()
     state.pendingWord = word.word
     state.pendingCounted = true
@@ -1314,7 +1346,31 @@ export function apply(ctx, config) {
   // Inside the due set the three tracks are ordered weakest-first (wrong →
   // fuzzy → ok), and the new-word slots are put at the FRONT of the batch so a
   // review backlog can never silently eat a beginner's new-word budget.
+  function hitDailyCap(word, now = Date.now()) {
+    if (!(cfg.maxRepsPerDay > 0)) return false
+    return word.repsDate === todayKey() && (word.reps || 0) >= cfg.maxRepsPerDay
+  }
+
+  // 错词专项 (v2.6.0): a dedicated pass over the wrong-word pool. It ignores
+  // `dueAt` for the first pass (the user asked to drill the mistakes now), never
+  // touches new words, and remembers within the session which words it already
+  // asked so one wrong answer cannot make the same word repeat forever.
+  function buildWrongQueue(now = Date.now()) {
+    const asked = new Set(Array.isArray(state.focus && state.focus.asked) ? state.focus.asked : [])
+    const candidates = entries()
+      .filter((word) => word.tier === 'wrong' && !isNewWord(word) && !asked.has(word.word) && !hitDailyCap(word, now))
+      .sort((a, b) => (b.errors || 0) - (a.errors || 0) || (b.lastErrorAt || 0) - (a.lastErrorAt || 0))
+    const picked = []
+    for (const word of candidates) {
+      if (picked.length >= cfg.queueSize) break
+      if (blockFor(word)) continue
+      picked.push(word.word)
+    }
+    return picked
+  }
+
   function buildQueue(now = Date.now()) {
+    if (state.focus && state.focus.mode === 'wrong') return buildWrongQueue(now)
     const due = dueNowList(now)
     const dueNew = due.filter((word) => isNewWord(word))
     const reviewsByTier = { wrong: [], fuzzy: [], ok: [] }
@@ -1385,6 +1441,11 @@ export function apply(ctx, config) {
       }
     }
     if (state.queue.length === 0) {
+      if (state.focus && state.focus.mode === 'wrong') {
+        const done = finishWrongSession()
+        goIdle({ kind: 'wrong-done', count: done.asked, remaining: done.remaining })
+        return { ok: false, reason: 'empty' }
+      }
       goIdle({ kind: entries().length === 0 ? 'empty' : 'no-due', count: 0 })
       return { ok: false, reason: 'empty' }
     }
@@ -1498,7 +1559,45 @@ export function apply(ctx, config) {
     cancelQqPush()
     markTick()
     state.loop = 'stopped'
+    // Stopping ends the wrong-only pass too; Start returns to the normal queue.
+    state.focus = null
     saveLedger()
+  }
+
+  function finishWrongSession() {
+    const focus = state.focus
+    const asked = focus && Array.isArray(focus.asked) ? focus.asked.length : 0
+    const remaining = entries().filter((word) => word.tier === 'wrong' && !isNewWord(word)).length
+    state.focus = null
+    saveLedger()
+    const text =
+      remaining > 0
+        ? `错词专项完成：过了一遍 ${asked} 个错词，还剩 ${remaining} 个（今天的次数已到上限，明天再练）。`
+        : `错词专项完成：过了一遍 ${asked} 个错词，错词池已清空 👏`
+    if (qqMode()) qqPushText(text)
+    ctx.logger?.info?.(`${PLUGIN}: [wrong] session done asked=${asked} remaining=${remaining}`)
+    return { asked, remaining }
+  }
+
+  // Start a wrong-words-only session in the selected conversation.
+  function startWrongReview(sessionId) {
+    const target = sessionId || selectedSessionId() || routedSessionId()
+    const available = entries().filter((word) => word.tier === 'wrong' && !isNewWord(word))
+    if (available.length === 0) return { ok: false, error: 'no-wrong' }
+    if (!target) return { ok: false, error: 'no-session' }
+    state.focus = { mode: 'wrong', at: Date.now(), asked: [] }
+    state.queue = []
+    state.pendingWord = null
+    state.pendingCounted = false
+    saveLedger()
+    const result = startLoop(target)
+    if (!result.ok) {
+      state.focus = null
+      saveLedger()
+      if (result.error === 'no-due' || result.error === 'no-words') return { ok: false, error: 'no-wrong' }
+      return { ok: false, error: result.error, quota: result.quota }
+    }
+    return { ok: true, word: result.word, queue: result.queue, available: available.length }
   }
 
   // ── The user's own answer, kept for the plugin-side verdict check ────────
@@ -2417,6 +2516,38 @@ export function apply(ctx, config) {
     `${PLUGIN}: vocab_weekly_report tool`,
   )
 
+  ctx.effect(
+    () => ctx.tools.register({
+      name: 'vocab_review_wrong',
+      description:
+        'Start a wrong-words-only review pass in the selected conversation: every word that is currently on the wrong track is asked once (highest error count first), without touching the new-word budget. Use when the user asks to review mistakes / wrong words. The plugin schedules and pushes the questions; answer grading follows the normal protocol.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      output: toolOutput,
+      async execute(_args, exec) {
+        const callerId = sessionIdOfAgent(exec && exec.agent)
+        const result = startWrongReview(callerId || '')
+        if (!result.ok) {
+          const message =
+            result.error === 'no-wrong'
+              ? 'The wrong-word pool is empty: run a normal review first, failed words join it automatically.'
+              : result.error === 'no-session'
+                ? 'Select a conversation first.'
+                : result.error === 'quota'
+                  ? `${result.quota && result.quota.message ? result.quota.message : 'Daily limit reached'}.`
+                  : 'Could not start the wrong-word review.'
+          return { ok: false, message }
+        }
+        const head = state.words[state.queue[0]]
+        return {
+          ok: true,
+          message: `Wrong-words review started for ${result.available} word(s). Ask only the first word now: Q: ${head ? head.word : ''}`,
+          queue: result.queue,
+        }
+      },
+    }),
+    `${PLUGIN}: vocab_review_wrong tool`,
+  )
+
   // ── Reminders (timestamp comparison, at most N per day) ──────────────────
   function checkReminder() {
     if (settings.reminderMaxPerDay <= 0) return
@@ -2990,6 +3121,10 @@ export function apply(ctx, config) {
         countToday: settings.remindCountDate === todayKey() ? settings.remindCount : 0,
         maxPerDay: settings.reminderMaxPerDay,
       },
+      focus: state.focus && state.focus.mode === 'wrong'
+        ? { mode: 'wrong', asked: (state.focus.asked || []).length, at: state.focus.at }
+        : null,
+      wrongAvailable: all.filter((word) => word.tier === 'wrong' && !isNewWord(word)).length,
       weekly: {
         lastAt: state.weekly.lastAt,
         nextAt: state.weekly.lastAt ? state.weekly.lastAt + 7 * 86400_000 : null,
@@ -3122,6 +3257,7 @@ export function apply(ctx, config) {
     state.dailyCounters = freshCounters()
     state.loop = 'stopped'
     state.idleReason = null
+    state.focus = null
     state.weekly = {
       lastAt: null,
       pendingAt: null,
@@ -3507,6 +3643,25 @@ export function apply(ctx, config) {
                 quota: result.quota || null,
               },
             })
+            return
+          }
+          if (req.method === 'POST' && action === 'review/wrong') {
+            const target = await ensureSelectedSession()
+            const result = startWrongReview(target || '')
+            if (!result.ok) {
+              const messages = {
+                'no-wrong': '错词池是空的：先做一轮正常复习，答错的词会自动进来。',
+                'no-session': '先在面板里选一个对话，错词复习要在里面提问。',
+                quota: result.quota && result.quota.message ? result.quota.message : '今天已达上限',
+              }
+              writeJson(res, 200, {
+                ok: false,
+                error: { code: result.error, message: messages[result.error] || result.error },
+                value: await stateWithSessions(),
+              })
+              return
+            }
+            writeJson(res, 200, { ok: true, value: { ...(await stateWithSessions()), wrongReview: result } })
             return
           }
           if (req.method === 'POST' && action === 'weekly/run') {

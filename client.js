@@ -72,6 +72,12 @@ window.__ModuleLoader__.load({
       weeklyPriority: 'priority words',
       weeklyImportantCount: 'reinforced words',
       weeklyStopFirst: 'Stop the review loop first, then generate the weekly review.',
+      reviewWrong: 'Review wrong words',
+      reviewWrongEmpty: 'The wrong-word pool is empty — fail a word in a normal review first.',
+      wrongFocus: 'Wrong-word pass',
+      wrongAsked: 'asked',
+      wrongDone: 'Wrong-word pass finished',
+      wrongRemaining: 'left for tomorrow',
       unlimited: '0 = unlimited',
       save: 'Save',
       saved: 'Saved',
@@ -191,6 +197,12 @@ window.__ModuleLoader__.load({
       weeklyPriority: '优先新词',
       weeklyImportantCount: '加强词',
       weeklyStopFirst: '先停止当前复习，再生成周报。',
+      reviewWrong: '复习错词',
+      reviewWrongEmpty: '错词池是空的：先正常复习一轮，答错的词会自动进来。',
+      wrongFocus: '错词专项',
+      wrongAsked: '已过',
+      wrongDone: '错词专项完成',
+      wrongRemaining: '剩余明天再练',
       unlimited: '0 = 不限制',
       save: '保存',
       saved: '已保存',
@@ -748,6 +760,28 @@ window.__ModuleLoader__.load({
           .finally(() => setWeeklyBusy(false))
       }
 
+      // 错词专项：只过一遍错词池，不占新词额度。
+      const reviewWrong = () => {
+        if (wordBusy) return
+        requestNotificationPermission()
+        setWordBusy('wrong-review')
+        setActionError('')
+        api('review/wrong', { method: 'POST' })
+          .then(publish)
+          .catch((cause) => {
+            const code = cause && cause.code
+            if (cause && cause.value) publish(cause.value)
+            setActionError(
+              code === 'no-wrong'
+                ? t('reviewWrongEmpty')
+                : code === 'no-session'
+                  ? t('noSession')
+                  : String(cause && cause.message ? cause.message : cause),
+            )
+          })
+          .finally(() => setWordBusy(''))
+      }
+
       const exportWords = (format) => {
         try {
           const name = format === 'csv' ? 'vocab-weak.csv' : format === 'json' ? 'vocab-weak.json' : 'vocab-weak.txt'
@@ -768,6 +802,8 @@ window.__ModuleLoader__.load({
       const total = snapshot ? snapshot.total : 0
       const dueTiers = snapshot && snapshot.dueTiers ? snapshot.dueTiers : { wrong: 0, fuzzy: 0, ok: 0, new: 0 }
       const weekly = snapshot ? snapshot.weekly : null
+      const focus = snapshot ? snapshot.focus : null
+      const wrongAvailable = snapshot ? snapshot.wrongAvailable || 0 : 0
       const loop = snapshot ? snapshot.loop : 'idle'
       const running = loop === 'running'
       const turnInFlight = Boolean(snapshot && snapshot.turnInFlight)
@@ -979,6 +1015,20 @@ window.__ModuleLoader__.load({
                 ),
               )
             : null,
+          focus
+            ? h(
+                'div',
+                { className: 'vr-idle', role: 'status' },
+                `${t('wrongFocus')}: ${t('wrongAsked')} ${focus.asked}`,
+              )
+            : null,
+          !running && idleReason && idleReason.kind === 'wrong-done'
+            ? h(
+                'div',
+                { className: 'vr-idle', role: 'status' },
+                `${t('wrongDone')}${idleReason.remaining > 0 ? ` · ${t('wrongRemaining')} ${idleReason.remaining}` : ''}`,
+              )
+            : null,
           quota ? h('div', { className: 'vr-quota', role: 'status' }, quota.message) : null,
           !running && idleReason && idleReason.kind === 'no-due'
             ? h(
@@ -1043,6 +1093,17 @@ window.__ModuleLoader__.load({
                   h(
                     'span',
                     { className: 'vr-weak-actions' },
+                    h(
+                      'button',
+                      {
+                        className: 'vr-mini',
+                        type: 'button',
+                        onClick: reviewWrong,
+                        disabled: Boolean(wordBusy) || wrongAvailable === 0 || running,
+                        title: wrongAvailable === 0 ? t('reviewWrongEmpty') : t('reviewWrong'),
+                      },
+                      wordBusy === 'wrong-review' ? t('weeklyWorking') : t('reviewWrong'),
+                    ),
                     h(
                       'button',
                       { className: 'vr-mini', type: 'button', onClick: () => exportWords('csv'), disabled: weak.length === 0 },
