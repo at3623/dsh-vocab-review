@@ -1652,5 +1652,26 @@ const tagAgain = await tagTool.execute({}, { agent: tagEnv.agent })
 assert.match(tagAgain.message, /already has an exam-frequency tag|Nothing to tag/u)
 console.log('PASS frequency tagging: the model labels waiting new words and the daily order follows')
 
+// ── 52. Frequency tagging from a chat that is not the review target ─────
+const tagOtherDir = join(root, 'freq-tag-other')
+const tagOtherEnv = freshEnv(tagOtherDir, {}, {
+  sessionId: 'session-web',
+  sessions: [
+    { sessionId: 'session-other', updatedAt: Date.now(), projections: { values: { title: 'Other' } } },
+    { sessionId: 'session-web', updatedAt: Date.now(), projections: { values: { title: 'Web' } } },
+  ],
+})
+await post(tagOtherEnv, 'select', { sessionId: 'session-other' })
+await tagOtherEnv.tools.get('vocab_import').execute({ words: 'tango, uniform' }, { agent: tagOtherEnv.agent })
+const tagOtherTool = tagOtherEnv.tools.get('vocab_tag_frequency')
+const tagOtherResult = await tagOtherTool.execute({}, { agent: tagOtherEnv.agent })
+assert.equal(tagOtherResult.words.length, 2)
+fire(tagOtherEnv, answerText('FREQ: tango:high, uniform:low'), { id: 'session-web' })
+await settle()
+const tagOtherLedger = loadLedger(tagOtherDir)
+assert.equal(tagOtherLedger.words.tango.freq, 'high', 'tagging works outside the routed review session')
+assert.equal(tagOtherLedger.words.uniform.freq, 'low')
+console.log('PASS frequency tagging: works from a session that is not the review target')
+
 rmSync(root, { recursive: true, force: true })
 console.log('\nALL CHECKS PASSED')

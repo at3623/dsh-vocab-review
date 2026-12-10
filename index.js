@@ -2381,9 +2381,9 @@ export function apply(ctx, config) {
   function handleAssistantText(text, session) {
     if (!text) return
     const sessionId = session && typeof session.id === 'string' ? session.id : undefined
-    const routed = routedSessionId()
-    if (routed && sessionId && sessionId !== routed) return
-    // A pending frequency-tagging batch is answered with a FREQ line.
+    // A pending frequency-tagging batch is answered with a FREQ line. This is
+    // checked BEFORE the routing filter: the tool can be called from the chat
+    // the user is writing in, which is not necessarily the review conversation.
     if (state.freqTag && sessionId === state.freqTag.sessionId) {
       const tags = parseFreqTags(text, state.freqTag.words)
       if (tags) {
@@ -2391,6 +2391,8 @@ export function apply(ctx, config) {
         return
       }
     }
+    const routed = routedSessionId()
+    if (routed && sessionId && sessionId !== routed) return
     // A pending weekly report is answered in prose, not with grade lines.
     if (state.weekly.pendingAt && sessionId && sessionId === state.weekly.pendingSessionId) {
       const weekly = parseWeeklyReport(text)
