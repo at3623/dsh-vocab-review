@@ -845,13 +845,13 @@ fire(easeEnv, answerText('❌ abandon = 放弃'))
 await settle()
 let easeLedger = loadLedger(easeDir)
 assert.equal(easeLedger.words.abandon.ease, 0.85, 'a wrong answer lowers ease by 0.15')
-easeLedger.words.abandon.dueAt = Date.now() - 1_000
-easeLedger.words.abandon.lastResultAt = Date.now() - 5_000
-writeFileSync(join(easeDir, 'ledger.json'), JSON.stringify(easeLedger))
-const easeEnv2 = freshEnv(easeDir)
-assert.equal((await post(easeEnv2, 'start')).ok, true)
-fireUser(easeEnv2, '放弃')
-fire(easeEnv2, answerText('✅ abandon = 放弃'))
+// The daily wrong pass immediately re-asks a freshly failed word once; answer it
+// correctly and its next rung is the 10m consolidation rung.
+assert.equal(easeLedger.pendingWord, 'abandon', 'the wrong word is re-asked by the daily wrong pass')
+// The 1.5s duplicate-answer guard is measured from the previous answer.
+await new Promise((resolve) => setTimeout(resolve, 1_600))
+fireUser(easeEnv, '放弃')
+fire(easeEnv, answerText('✅ abandon = 放弃'))
 await settle()
 easeLedger = loadLedger(easeDir)
 assert.equal(easeLedger.words.abandon.ease, 0.9, 'a correct answer raises ease by 0.05')
@@ -1109,15 +1109,13 @@ fireUser(capSeed, 'x')
 fire(capSeed, answerText('❌ zulu = m'))
 await settle()
 let capLedger = loadLedger(capDir)
-assert.equal(capLedger.words.zulu.reps, 1, 'the first ask is counted for today')
+assert.equal(capLedger.pendingWord, 'zulu', 'the wrong pass re-asks the failed word once')
+assert.equal(capLedger.words.zulu.reps, 2, 'import + the wrong-pass ask are both counted today')
 assert.ok(capLedger.words.zulu.dueAt < Date.now() + 10 * 60_000, 'the first miss still retries in 5m')
-capLedger.words.zulu.dueAt = Date.now() - 1_000
-capLedger.words.zulu.lastResultAt = Date.now() - 6_000
-writeFileSync(join(capDir, 'ledger.json'), JSON.stringify(capLedger))
-const capEnv2 = freshEnv(capDir, capConfig)
-assert.equal((await post(capEnv2, 'start')).ok, true)
-fireUser(capEnv2, 'y')
-fire(capEnv2, answerText('❌ zulu = m'))
+// That second miss hits maxRepsPerDay=2.
+await new Promise((resolve) => setTimeout(resolve, 1_600))
+fireUser(capSeed, 'y')
+fire(capSeed, answerText('❌ zulu = m'))
 await settle()
 capLedger = loadLedger(capDir)
 assert.equal(capLedger.words.zulu.reps, 2)
@@ -1135,39 +1133,42 @@ const capState = await state(freshEnv(capDir, capConfig))
 assert.equal(capState.queue.includes('zulu'), false, 'a capped word is not re-queued today')
 console.log('PASS daily cap: maxRepsPerDay stops the same word from being asked again and again in one day')
 
-// ── 38. Every batch keeps room for new words while reviews are due ──────
-const mixDir = join(root, 'mix')
-const mixEnv = freshEnv(mixDir, { queueSize: 4, newWordsPerBatch: 2 })
+// ── 38. Daily phases: new words first, then reviews — never mixed ───────
+const mixDir = join(root, 'phases')
+const mixConfig = { queueSize: 4, dailyNewLimit: 2 }
+const mixEnv = freshEnv(mixDir, mixConfig)
 await mixEnv.tools.get('vocab_import').execute({ words: 'one, two, three, four' }, { agent: mixEnv.agent })
-assert.deepEqual(loadLedger(mixDir).queue, ['one', 'two', 'three', 'four'])
-for (let index = 0; index < 4; index++) {
+assert.deepEqual(loadLedger(mixDir).queue, ['one', 'two'], 'phase 1 asks only new words, up to the daily limit')
+const mixPhaseState = await state(mixEnv)
+assert.equal(mixPhaseState.phase, 'new')
+assert.equal(mixPhaseState.phaseInfo.newLeft, 1, 'one new-word slot is left today (the import counted its first question)')
+assert.equal(mixPhaseState.phaseInfo.newWaiting, 4)
+// Answer the two new words: the day's new-word budget is used up.
+for (let index = 0; index < 2; index++) {
   const pending = loadLedger(mixDir).pendingWord
   fireUser(mixEnv, 'm')
   fire(mixEnv, answerText(`✅ ${pending} = m`))
   await settle()
 }
-// Force a mixed state: two due reviews plus two never-asked words.
+assert.equal((await state(mixEnv)).counters.new, 2)
+// Free their reviews and restart: the new quota is done, so phase 3 asks reviews
+// and never mixes them back into the new-word phase.
 const mixLedger = loadLedger(mixDir)
 for (const key of ['one', 'two']) {
-  mixLedger.words[key].lastResultAt = null
-  mixLedger.words[key].correct = 0
-  mixLedger.words[key].stage = 0
   mixLedger.words[key].dueAt = Date.now() - 1_000
+  mixLedger.words[key].lastResultAt = Date.now() - 6_000
 }
-for (const key of ['three', 'four']) mixLedger.words[key].dueAt = Date.now() - 1_000
 mixLedger.queue = []
 mixLedger.loop = 'stopped'
 writeFileSync(join(mixDir, 'ledger.json'), JSON.stringify(mixLedger))
-const mixEnv2 = freshEnv(mixDir, { queueSize: 4, newWordsPerBatch: 2 })
+const mixEnv2 = freshEnv(mixDir, mixConfig)
 const mixStart = await post(mixEnv2, 'start')
 assert.equal(mixStart.ok, true)
-const mixState = mixStart.value
-assert.equal(mixState.queue.length, 4, 'a full batch is built')
-const queuedNew = mixState.queue.filter((key) => mixLedger.words[key].lastResultAt === null)
-const queuedReviews = mixState.queue.filter((key) => mixLedger.words[key].lastResultAt !== null)
-assert.equal(queuedNew.length, 2, 'two slots are reserved for never-asked words')
-assert.equal(queuedReviews.length, 2, 'the rest of the batch is due reviews')
-console.log('PASS interleaving: a review backlog no longer starves the never-asked words')
+assert.deepEqual(mixStart.value.queue.slice().sort(), ['one', 'two'], 'once the new quota is done, due reviews are asked')
+assert.equal((await state(mixEnv2)).phase, 'review')
+// And the new words still waiting (three/four) were never asked in those batches.
+assert.equal(loadLedger(mixDir).words.three.lastResultAt, null, 'new words wait for tomorrow instead of mixing in')
+console.log('PASS phases: new words first (daily quota), then due reviews; the two never mix')
 
 // ── 39. Ladder config: legacy default upgraded, explicit custom kept ────
 const legacyDir = join(root, 'legacy-ladder')
@@ -1488,6 +1489,33 @@ assert.ok(wrongTool, 'the wrong-review tool is registered')
 const wrongToolResult = await wrongTool.execute({}, { agent: emptyWrongEnv.agent })
 assert.equal(wrongToolResult.ok, false)
 console.log('PASS wrong pass guard: an empty wrong pool explains itself and asks nothing')
+
+// ── 49. Day order: new word first, its miss joins the wrong pass ────────
+const orderDir = join(root, 'day-order')
+const orderConfig = { dailyNewLimit: 1, queueSize: 4 }
+const orderEnv = freshEnv(orderDir, orderConfig)
+await orderEnv.tools.get('vocab_import').execute({ words: 'alpha, beta' }, { agent: orderEnv.agent })
+assert.equal((await state(orderEnv)).phase, 'new')
+assert.equal(loadLedger(orderDir).pendingWord, 'alpha', 'a new word is asked first')
+fireUser(orderEnv, 'x')
+fire(orderEnv, answerText('❌ alpha = m'))
+await settle()
+const orderAfterWrong = loadLedger(orderDir)
+assert.equal(orderAfterWrong.words.alpha.tier, 'wrong', 'the miss joins the wrong pool')
+assert.equal(orderAfterWrong.pendingWord, 'alpha', "the same day's wrong pass re-asks the missed word")
+assert.equal((await state(orderEnv)).phase, 'wrong')
+assert.equal((await state(orderEnv)).phaseInfo.wrongAskedToday, 1)
+// Answer it right: the pass is done and the day stops on the new-word quota.
+await new Promise((resolve) => setTimeout(resolve, 1_600))
+fireUser(orderEnv, 'm')
+fire(orderEnv, answerText('✅ alpha = m'))
+await settle()
+const orderEnd = loadLedger(orderDir)
+assert.equal(orderEnd.words.alpha.tier, 'ok')
+assert.equal(orderEnd.loop, 'stopped')
+assert.ok(orderEnd.quota && orderEnd.quota.message.includes('new 1/1'), 'the day stops on the new-word quota')
+assert.equal(orderEnd.words.beta.lastResultAt, null, 'the second new word waits for tomorrow')
+console.log("PASS day order: new word first, its miss joins the wrong pass, then the day stops on the new quota")
 
 rmSync(root, { recursive: true, force: true })
 console.log('\nALL CHECKS PASSED')

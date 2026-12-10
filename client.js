@@ -60,6 +60,10 @@ window.__ModuleLoader__.load({
       tierFuzzy: 'doubtful',
       tierOk: 'known',
       tierNew: 'new',
+      phaseToday: 'Today',
+      phaseNew: 'new words',
+      phaseWrong: 'wrong-word pass',
+      phaseReview: 'due reviews',
       weeklyTitle: 'Weekly review',
       weeklyNone: 'No weekly review yet — generate one after a few days of study.',
       weeklyPending: 'Generating the weekly review…',
@@ -185,6 +189,10 @@ window.__ModuleLoader__.load({
       tierFuzzy: '存疑',
       tierOk: '对',
       tierNew: '新词',
+      phaseToday: '今日',
+      phaseNew: '新词',
+      phaseWrong: '错词复习',
+      phaseReview: '待复习',
       weeklyTitle: '本周复盘',
       weeklyNone: '还没有周报：学几天后点「生成本周复盘」。',
       weeklyPending: '正在生成本周复盘…',
@@ -804,6 +812,7 @@ window.__ModuleLoader__.load({
       const weekly = snapshot ? snapshot.weekly : null
       const focus = snapshot ? snapshot.focus : null
       const wrongAvailable = snapshot ? snapshot.wrongAvailable || 0 : 0
+      const phaseInfo = snapshot ? snapshot.phaseInfo : null
       const loop = snapshot ? snapshot.loop : 'idle'
       const running = loop === 'running'
       const turnInFlight = Boolean(snapshot && snapshot.turnInFlight)
@@ -969,6 +978,13 @@ window.__ModuleLoader__.load({
             { className: 'vr-counters' },
             `${t('dueTracks')}: ${t('tierWrong')} ${dueTiers.wrong} · ${t('tierFuzzy')} ${dueTiers.fuzzy} · ${t('tierOk')} ${dueTiers.ok} · ${t('tierNew')} ${dueTiers.new}`,
           ),
+          phaseInfo
+            ? h(
+                'div',
+                { className: 'vr-counters', 'aria-live': 'polite' },
+                `${t('phaseToday')}: ${t('phaseNew')} ${phaseInfo.newAsked}/${phaseInfo.newLimit > 0 ? phaseInfo.newLimit : '∞'} · ${t('phaseWrong')} ${phaseInfo.wrongAskedToday}/${phaseInfo.wrongPool} · ${t('phaseReview')} ${snapshot.dueNow}`,
+              )
+            : null,
           weekly
             ? h(
                 'div',

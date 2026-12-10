@@ -142,11 +142,27 @@ dsh plugin --profile <profile> add github:at3623/dsh-vocab-review
 答对（第一次就答对）→ 1 天后 → 答对 → 3 天后 → 答对 → 7 天后 …
 ```
 
+### 每天的顺序：新词 → 错词复习 → 到期复习（v2.7.0）
+
+每天的学习分成三个阶段，**按顺序进行、不会混在同一批里**（这就是"先问新词，错的进错词池，再复习错词"）：
+
+| 阶段 | 内容 | 上限/来源 |
+| --- | --- | --- |
+| 1. 新词 | 从图片导入、还没被问过的词 | 每天 `dailyNewLimit`（默认 20）个；周报 FOCUS 的词排在前面 |
+| 2. 错词复习 | 当前在「错」轨道上的词，每个词**每天一遍** | 不占新词额度，也不受"到期时间"限制（今天点开始就会过一遍） |
+| 3. 到期复习 | 正确/存疑轨道到期的词，按阶梯排期 | 不设每日额度 |
+
+- 新词答错 → 直接进错词池，**当天**就会被阶段 2 再过一遍（同一批结束就切到错词），不需要你手动做什么；答对 → 进正确轨道（1 天后）。
+- 错词每个词每天最多问一遍（`wrongPassPerDay`，默认开），`maxRepsPerDay`（默认 3）兜底；错词池清空后当天不再问。想连问更多遍：关掉 `wrongPassPerDay`（回到旧的"只有到期才问"模式）。
+- 面板「今日」一行会显示 `新词 3/20 · 错词复习 5/52 · 待复习 12`，一眼看出现在处于哪个阶段。
+- 三种方式立即复习错词：面板 **复习错词** 按钮、QQ `/wrong`、模型工具 `vocab_review_wrong`（不计入阶段 2 的每日一遍限制——它就是你主动加练）。
+- 手动「开始」也会从阶段 1 开始：先把今天的新词问完，再自动进入错词复习和到期复习。
+
 ### 三档分档复习与额度（v2.4.0）
 
 - **三条轨道各走各的**：`✅` 用天数阶梯、`🤔` 用小时级阶梯、`❌` 用 5 分钟重问；面板「到期分档」一行会显示 `错 X · 存疑 Y · 对 Z · 新词 N`。批次里也按这顺序（错 → 存疑 → 对）优先出题。
 - **连续答对逐渐降低复习频率**：同一轨道上每答对一次就升一档（1 天 → 3 天 → 7 天 → 14 天 → 30 天），不会在同一个间隔上反复问。
-- **新词和复习分开，互不挤占**：只有新词有每日额度（`dailyNewLimit`，默认 20）；**复习没有额度上限**（旧的 `dailyReviewLimit` 已取消）。每批还会固定给新词留 `newWordsPerBatch`（默认 2）个位置并放在批次最前面，所以复习再多也不会把新词挤掉。
+- **新词和复习分开，互不挤占**：只有新词有每日额度（`dailyNewLimit`，默认 20）；**复习没有额度上限**（旧的 `dailyReviewLimit` 已取消）。v2.7.0 起新词、错词、到期复习按阶段分开进行，新词阶段永远先跑完，复习再多也不会把新词挤掉。
 - **新词问过就进复习系统**：一个词第一次被问过之后就不再算"新词"，按这一题的判定进入对应轨道（✅→对 / 🤔→存疑 / ❌→错），以后按轨道排期。
 - **到期自动推送提问（QQ）**：没有在复习、又有复习词到期时，插件会把第一道题直接推到最近聊过的 QQ 会话（`⏰ 有 N 个复习词到期（错 X · 存疑 Y）。开始复习，第一题：Q: …`），并自动开始循环。默认 **60 分钟冷却、每天最多 3 次、只在 8:00–22:00**，面板「限额与提醒」里有开关。
 
@@ -195,11 +211,11 @@ ADVICE: <下周的具体建议>
 
 现在：
 
-- 每个批次**固定给新词留 `newWordsPerBatch`（默认 2）个位置**并排在最前；复习积压不会再饿死新词；
+- v2.7.0 起**新词、错词、到期复习按阶段分开**：先把今天的新词问完，再过错词池，最后是到期复习；
 - 阶梯改成以天为单位（10 分钟 / 1 天 / 3 天 / 7 天 / 14 天 / 30 天），答对的词当天不再反复出现；
 - `maxRepsPerDay`（默认 3）兜底：同一个词一天最多问 3 次，超过顺延到次日早上。
 
-想改回"复习优先、新词靠后"的老行为：`newWordsPerBatch: 0`。想完全关掉每日次数上限：`maxRepsPerDay: 0`。
+想关掉每天一遍的错词池：`wrongPassPerDay: false`。想完全关掉每日次数上限：`maxRepsPerDay: 0`。
 
 ### 三档判定与二次校验
 
@@ -267,7 +283,7 @@ ADVICE: <下周的具体建议>
 
 - `autoContinue: true`（默认开）时，队列空了会自动用**此刻已到期**的词补满并继续问，不会再"问几个就停"。
 - 补队只用 `dueAt <= now` 的词，不会把还没到期的词提前拉进来烧配额；刚答过的词被推到下一档，不会被立刻重问。
-- **每批都给新词留座（v2.3.0）**：一批 5 个词里有 3 个到期复习 + 2 个没背过的新词（`newWordsPerBatch`）。否则复习积压会把新词永远挤在后面。
+- **新词先跑完（v2.7.0）**：阶段制让今天的新词全部问完才进入错词/复习，复习再多也不会把新词挤到后面。
 - 结束只有两种可能，而且都会说明原因：
   - 到每日上限 → `loop: stopped`，面板显示 `今日已达上限 (review 12/12)`；
   - 没有到期词 → `loop: idle`，面板显示 `今天到期的单词都已复习完 · 下一个到期 17:35`，QQ 上会推一条 `✅ 今天到期的单词都复习完了（今日 N 个，下一个 17:35 到期）。想继续就回「开始背单词」。`
@@ -394,7 +410,8 @@ QQ 开放平台的接口有频率限制，请求太快会返回 `HTTP 400 {"code
 | --- | --- | --- |
 | `queueSize` | `5` | 一轮队列词数（1–20），只是批量大小 |
 | `autoContinue` | `true` | 队列空了自动用已到期词续轮 |
-| `newWordsPerBatch` | `2` | 每批固定留给新词的槽位，且排在最前（0 = 复习优先、新词靠后） |
+| `newWordsPerBatch` | `2` | **已弃用**（v2.7.0 起新词/错词/复习按阶段分开，不再按批混排） |
+| `wrongPassPerDay` | `true` | 每天把错词池过一遍（false = 只按到期时间问错词） |
 | `maxRepsPerDay` | `3` | 同一个词一天最多问几次，超过顺延到次日早上（0 = 不限） |
 | `wrongInject` | `2` | （已由三轨排序取代，保留兼容；批次现在按 错→存疑→对 排序） |
 | `retryDelayMinutes` | `5` | 答错后多久重问 |
@@ -442,7 +459,7 @@ npm test          # 4 个离线 harness
 npm run check     # 语法检查
 ```
 
-- `test/harness.mjs` —— 48 项：导入、✅/❌/🤔 记账、压缩注入、停止/继续、每日限额、面板改限额、每日提醒、跨天清零、重启持久化、QQ 通道、**自动续轮**、QQ 自动停下时推一条说明、**插件否决模型 ✅**、**模糊半档**、**🤔 后正常 ✅ 升档**、**薄弱词本 + 已掌握/重问/删除 + CSV 导出**、**ledger 版本守卫**、**「不知道」一律算错**、**短中文近义半会并记入词义池**、**文章导入（过滤基础词 + 拒收 `:out` 超纲词 + 限流 + 不自动开始）**、**文章导入边界（全是基础词 / 已有词）**、**考试范围（单次指定考试、`:out` 拒收、`examLevel` 默认值）**、**难度因子 ease**、**CSV/JSON/Anki 三种导出**、**每日历史**、**诊断字段与上次导入**、**1500 词性能**、**划线图附带 `extra` 高频词（过滤 + 限量 + 来源标记）**、**`includeHighFreq:false` 只收划线词**、**HTTP 路由的 connection 信任检查**、**阶梯曲线（首次答对直接 1 天 → 3 天 → 7 天+；答错 5 分钟；重学先 10 分钟）**、**不会提前问到期的词**、**`<system-reminder>` 不再误否决 ✅**、**重置进度（需确认、保留词义）**、**每日次数上限 maxRepsPerDay**、**复习积压时每批仍给新词留位**、**三档独立轨道（❌ 5 分钟 / 🤔 10 分钟→4 小时 / ✅ 1 天→3 天）**、**复习不设每日额度、新词额度独立**、**QQ 到期自动推送提问（冷却 + 开关）**、**每周复盘（digest → LEVEL/FOCUS/IMPORTANT/ADVICE、priority/important 标记、IMPORTANT 间隔 ×0.6、优先新词先问、每周只自动生成一次）**、**错词专项（只问错词池、忽略 dueAt、不占新词额度、一遍只问一次、错词池清空后结束）**。
+- `test/harness.mjs` —— 49 项：导入、✅/❌/🤔 记账、压缩注入、停止/继续、每日限额、面板改限额、每日提醒、跨天清零、重启持久化、QQ 通道、**自动续轮**、QQ 自动停下时推一条说明、**插件否决模型 ✅**、**模糊半档**、**🤔 后正常 ✅ 升档**、**薄弱词本 + 已掌握/重问/删除 + CSV 导出**、**ledger 版本守卫**、**「不知道」一律算错**、**短中文近义半会并记入词义池**、**文章导入（过滤基础词 + 拒收 `:out` 超纲词 + 限流 + 不自动开始）**、**文章导入边界（全是基础词 / 已有词）**、**考试范围（单次指定考试、`:out` 拒收、`examLevel` 默认值）**、**难度因子 ease**、**CSV/JSON/Anki 三种导出**、**每日历史**、**诊断字段与上次导入**、**1500 词性能**、**划线图附带 `extra` 高频词（过滤 + 限量 + 来源标记）**、**`includeHighFreq:false` 只收划线词**、**HTTP 路由的 connection 信任检查**、**阶梯曲线（首次答对直接 1 天 → 3 天 → 7 天+；答错 5 分钟；重学先 10 分钟）**、**不会提前问到期的词**、**`<system-reminder>` 不再误否决 ✅**、**重置进度（需确认、保留词义）**、**每日次数上限 maxRepsPerDay**、**复习积压时每批仍给新词留位**、**三档独立轨道（❌ 5 分钟 / 🤔 10 分钟→4 小时 / ✅ 1 天→3 天）**、**复习不设每日额度、新词额度独立**、**QQ 到期自动推送提问（冷却 + 开关）**、**每周复盘（digest → LEVEL/FOCUS/IMPORTANT/ADVICE、priority/important 标记、IMPORTANT 间隔 ×0.6、优先新词先问、每周只自动生成一次）**、**错词专项（只问错词池、忽略 dueAt、不占新词额度、一遍只问一次、错词池清空后结束）**、**每日阶段顺序（新词额度用完后才问错词/复习，阶段不混排，错词入池当天复习，新词额度耗尽后按 new 限额停下）**。
 - `test/qq-builtin.mjs` —— 内置 QQ 的离线联调（假网关 + 假 HTTP）：token→gateway→identify、心跳、入境文字→会话提示→回传、入境图片→图片块、命令「开始背单词」直接推题、答题批改后推下一题、`/start /stats /stop /reset /help` 命令面板、消息去重、断线/禁用状态、**限流后按冷却时间重试而不是猛刷 `/gateway`**、**token 与网关地址缓存复用**、**会话失效丢弃网关缓存**。
 - `test/sessions-stop.mjs` —— 对话列表/选择持久化/路由、强暂停、归档回落。
 - `test/client-load-check.mjs` —— 用 mock loader 跑一遍 Client 半边，确认侧栏与面板注册。
@@ -521,7 +538,7 @@ The third-party `@hualiong/dsh-qq-bot` plugin is only an **alternative transport
 
    The model asks exactly one word (`Q: {word}`). After the answer it emits exactly one line, `✅ {word} = {meaning}` (known), `🤔 {word} = {meaning}` (half-known) or `❌ {word} = {meaning}` (unknown). The plugin watches the committed session event, records the result, and wakes the same chat with `继续复习` for the next word. The model never computes due words, quota, or scheduling — and it does not get the final say on correctness either: a model `✅` is re-checked against the stored meaning (see below).
 3. **Wrong-word ledger** — every error increments `errors` and stamps `lastErrorAt` in `<DSH_HOME>/vocab-review/ledger.json`; a fuzzy answer increments `fuzzy` instead. A correct answer advances the spaced-repetition stage and schedules the next review; the error history stays.
-4. **Spaced repetition, three tracks (v2.4.0)** — a correct answer climbs the days ladder `10m → 1d → 3d → 7d → 14d → 30d` (a clean first try skips the 10-minute rung and starts at one day); a doubtful answer (🤔) moves the word onto its own shorter ladder `10m → 4h → 1d → 3d`; a wrong answer (❌) retries after `retryDelayMinutes` (default 5) and then re-learns through the correct track. Consecutive correct answers keep widening the gap — that is the "连续答对逐渐降低复习频率" behaviour. A per-word **ease factor** (0.7–1.5; +0.05 per correct, −0.05 fuzzy, −0.15 wrong) bends each rung. `maxRepsPerDay` (default 3) is the hard ceiling: a word asked that often in one day is deferred to the next morning. Only NEW words have a daily quota (`dailyNewLimit`); reviews are **never capped** and cannot eat the new-word budget, and every batch puts its `newWordsPerBatch` (default 2) new words at the front. A word that has been asked once leaves the "new" bucket and joins its track's review schedule. The queue never holds a word before its `dueAt`.
+4. **Spaced repetition, three tracks (v2.4.0)** — a correct answer climbs the days ladder `10m → 1d → 3d → 7d → 14d → 30d` (a clean first try skips the 10-minute rung and starts at one day); a doubtful answer (🤔) moves the word onto its own shorter ladder `10m → 4h → 1d → 3d`; a wrong answer (❌) retries after `retryDelayMinutes` (default 5) and then re-learns through the correct track. Consecutive correct answers keep widening the gap — that is the "连续答对逐渐降低复习频率" behaviour. A per-word **ease factor** (0.7–1.5; +0.05 per correct, −0.05 fuzzy, −0.15 wrong) bends each rung. `maxRepsPerDay` (default 3) is the hard ceiling: a word asked that often in one day is deferred to the next morning. Only NEW words have a daily quota (`dailyNewLimit`); reviews are **never capped** and cannot eat the new-word budget. Since v2.7.0 the day runs in phases: new words first, then the daily wrong-word pass, then the due reviews — they never share a batch. A word that has been asked once leaves the "new" bucket and joins its track's review schedule. The queue never holds a word before its `dueAt`.
 5. **Persistence** — `ledger.json` (words, queue, loop state, daily counters) and `settings.json` (limits + reminder bookkeeping) are written atomically (temp file + rename). Page reloads never touch Host state; a Host restart reloads the queue and keeps the loop **stopped** until Start is pressed.
 
 ## Three review tracks and separate quotas (v2.4.0)
@@ -552,6 +569,16 @@ The plugin — not the model — decides what the marks mean:
 The report is stored in `ledger.json` (last 8), shown in the panel's **Weekly review** card, and pushed to QQ when the channel is available.
 
 Triggers: automatically once every 7 days inside `weeklyFromHour`–`weeklyToHour` (default 9–21) while the loop is idle — the plugin prompts `每周复盘`, parses the reply and gives up after 15 minutes if nothing parseable arrives; manually with the panel's **Generate weekly review** button or `/weekly` in QQ; the model can also call `vocab_weekly_report` when the user asks for a level evaluation.
+
+## Daily phases (v2.7.0)
+
+A study day runs in three phases that never share a batch (this is the "new words first, misses join the wrong pool, then the daily wrong review" model):
+
+1. **New words** — words read from images that have never been asked: up to `dailyNewLimit` (default 20) per day, weekly FOCUS words first.
+2. **Wrong-word pass** — every word currently on the wrong track, once per day (`wrongPassPerDay`); it does not wait for `dueAt`, never touches the new-word budget, and a word failed in phase 1 is re-asked here on the same day.
+3. **Due reviews** — the correct / doubtful tracks, according to their ladders (uncapped).
+
+A word answered wrong joins the wrong pool immediately; a word answered right moves onto the 1-day rung of the correct track. The panel's **Today** line shows `new words 3/20 · wrong-word pass 5/52 · due reviews 12`. Stopping ends the pass; Start begins again at phase 1 for that day. The manual wrong pass (panel / `/wrong` / `vocab_review_wrong`) remains as an extra drill on top of the daily pass.
 
 ## Why the same words kept coming back (v2.3.0)
 
@@ -764,7 +791,7 @@ It is silent: no prompt, no `steer`, no fake transcript message. Afterwards the 
 ## Verification
 
 - `npm test` — runs the four offline harnesses below.
-- `node test/harness.mjs` — Host harness: 3-word import, ✅/❌ ledger updates, compact injection, loop Pause (no prompt, queue kept), Start resume without double-counting, `dailyTotalLimit=5`, live settings edits, once-per-day reminder, date rollover, reload persistence, the QQ channel (binding discovery, Start pushes `Q:` through `send_qq_message` without prompting the web session, QQ-graded answer recorded, next question pushed only after that turn ends), continuous review (with `queueSize: 2` the loop still asks all 5 due words, then goes `idle` with a `no-due` reason), the QQ idle note, **the plugin veto (a model `✅` with a different meaning is scheduled as wrong)**, **the fuzzy half-step**, **a fuzzy followed by a matching ✅ advancing the ladder**, **the weak-word book plus Known/Ask again/Remove and the CSV export**, **the ledger schema guard**, **"不知道" being wrong even when the model says `✅`**, **a half-matched rewording graded half-known and joining the gloss pool**, **the article import (basic words filtered, `:out` refused, batch capped, loop waiting for Start, protocol updated)**, **the article edge cases (all-basic list, already-known words)**, **the exam scope (per-call exam level, `:out` refusal, `examLevel` as the default)**, **the ease factor**, **CSV/JSON/Anki exports**, **the daily history**, **diagnostics + last import**, **the 1500-word performance check**, **exam high-frequency `extra` words on a worksheet import (filtered, capped, source `exam`)**, **`includeHighFreq: false` importing underlined words only**, **the connection trust fence on the HTTP routes**, **the ladder curve (a clean first ✅ waits 1d → 3d → 7d+, a ❌ retries in 5m, a relearned word takes the 10m rung)**, **Start never pulling a word forward before its `dueAt`**, **`<system-reminder>` no longer vetoing a correct `✅`**, **reset progress (confirmation required, glosses kept)**, **the daily `maxRepsPerDay` cap**, and **a review backlog no longer starving never-asked words**, **three separate tracks (❌ 5m / 🤔 10m→4h / ✅ 1d→3d)**, **reviews uncapped while new words keep their own budget**, **the QQ due push (cooldown, single push, on/off switch)**, **weekly coaching (digest → LEVEL/FOCUS/IMPORTANT/ADVICE, priority and important marks, the 0.6 important interval factor, priority new words first, one automatic report per week)**, **the important-mark interval boost**, **the wrong-word pass (only the wrong pool, dueAt ignored, no new-word quota, one pass per word, wrong-done idle reason)**, and **an empty wrong pool refusing politely**.
+- `node test/harness.mjs` — Host harness: 3-word import, ✅/❌ ledger updates, compact injection, loop Pause (no prompt, queue kept), Start resume without double-counting, `dailyTotalLimit=5`, live settings edits, once-per-day reminder, date rollover, reload persistence, the QQ channel (binding discovery, Start pushes `Q:` through `send_qq_message` without prompting the web session, QQ-graded answer recorded, next question pushed only after that turn ends), continuous review (with `queueSize: 2` the loop still asks all 5 due words, then goes `idle` with a `no-due` reason), the QQ idle note, **the plugin veto (a model `✅` with a different meaning is scheduled as wrong)**, **the fuzzy half-step**, **a fuzzy followed by a matching ✅ advancing the ladder**, **the weak-word book plus Known/Ask again/Remove and the CSV export**, **the ledger schema guard**, **"不知道" being wrong even when the model says `✅`**, **a half-matched rewording graded half-known and joining the gloss pool**, **the article import (basic words filtered, `:out` refused, batch capped, loop waiting for Start, protocol updated)**, **the article edge cases (all-basic list, already-known words)**, **the exam scope (per-call exam level, `:out` refusal, `examLevel` as the default)**, **the ease factor**, **CSV/JSON/Anki exports**, **the daily history**, **diagnostics + last import**, **the 1500-word performance check**, **exam high-frequency `extra` words on a worksheet import (filtered, capped, source `exam`)**, **`includeHighFreq: false` importing underlined words only**, **the connection trust fence on the HTTP routes**, **the ladder curve (a clean first ✅ waits 1d → 3d → 7d+, a ❌ retries in 5m, a relearned word takes the 10m rung)**, **Start never pulling a word forward before its `dueAt`**, **`<system-reminder>` no longer vetoing a correct `✅`**, **reset progress (confirmation required, glosses kept)**, **the daily `maxRepsPerDay` cap**, and **a review backlog no longer starving never-asked words**, **three separate tracks (❌ 5m / 🤔 10m→4h / ✅ 1d→3d)**, **reviews uncapped while new words keep their own budget**, **the QQ due push (cooldown, single push, on/off switch)**, **weekly coaching (digest → LEVEL/FOCUS/IMPORTANT/ADVICE, priority and important marks, the 0.6 important interval factor, priority new words first, one automatic report per week)**, **the important-mark interval boost**, **the wrong-word pass (only the wrong pool, dueAt ignored, no new-word quota, one pass per word, wrong-done idle reason)**, **an empty wrong pool refusing politely**, and **the daily phase order (new words first, the missed word joins the same-day wrong pass, then the new-word quota stops the day)**.
 - `node test/qq-builtin.mjs` — offline built-in QQ test with a fake gateway and fake HTTP: token → gateway → identify, heartbeat, inbound text → session prompt → relay, inbound image → image prompt block, 开始背单词 pushing `Q:` directly, grading round trip + next question, the `/start /stats /stop /reset /help` command panel, message deduplication, disconnect/disable status, **rate-limit parking with a retry time instead of hammering `/gateway`**, **cached token + gateway URL on reconnect**, and **an invalid session dropping the gateway cache**.
 - `node test/sessions-stop.mjs` — conversation list (titles, archived/subagent excluded), selection persisted in `settings.json` + reload, Start routed to the selected session, strong-pause Stop (cancel + jobs/terminals/subagents, silent, `turnInFlight` false), idle Stop no-op, archived-selection fallback.
 - `node test/client-load-check.mjs` — evaluates the Client bundle with a mocked module loader and asserts the sidebar/main registrations.

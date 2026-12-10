@@ -72,8 +72,10 @@
       config:
         queueSize: 5
         autoContinue: true
+        # Deprecated since v2.7.0 (phases replaced per-batch mixing); kept for compatibility.
         newWordsPerBatch: 2
         maxRepsPerDay: 3
+        wrongPassPerDay: true
         wrongInject: 2
         retryDelayMinutes: 5
         verifyAnswers: true

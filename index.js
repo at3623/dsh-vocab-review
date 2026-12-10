@@ -77,6 +77,9 @@ const DEFAULTS = {
   fuzzyLadderMinutes: [10, 240, 1440, 4320],
   // Proactive QQ push: when review words are due and nobody is studying, push
   // the first question to the QQ chat that last talked to the bot.
+  // Wrong words get their own daily pass (v2.7.0): after the day's new words,
+  // the plugin walks the wrong pool once, then the spaced reviews.
+  wrongPassPerDay: true,
   qqDuePush: true,
   qqDuePushCooldownMinutes: 60,
   qqDuePushMaxPerDay: 3,
@@ -219,6 +222,7 @@ function resolveConfig(config) {
       return list.length > 0 ? list : DEFAULTS.fuzzyLadderMinutes.slice()
     })(),
     qqDuePush: raw.qqDuePush === false ? false : DEFAULTS.qqDuePush,
+    wrongPassPerDay: raw.wrongPassPerDay === false ? false : DEFAULTS.wrongPassPerDay,
     qqDuePushCooldownMinutes: clampNum(raw.qqDuePushCooldownMinutes, 5, 1440, DEFAULTS.qqDuePushCooldownMinutes),
     qqDuePushMaxPerDay: clampInt(raw.qqDuePushMaxPerDay, 0, 20, DEFAULTS.qqDuePushMaxPerDay),
     qqDuePushFromHour: clampInt(raw.qqDuePushFromHour, 0, 23, DEFAULTS.qqDuePushFromHour),
@@ -425,6 +429,8 @@ export function apply(ctx, config) {
       duePushCount: 0,
       duePushCountDate: '',
       focus: null,
+      phase: 'new',
+      wrongPass: { date: '', asked: [] },
       weekly: {
         lastAt: null,
         pendingAt: null,
@@ -539,6 +545,10 @@ export function apply(ctx, config) {
         if (Number.isFinite(parsed.duePushAt)) next.duePushAt = parsed.duePushAt
         if (Number.isFinite(parsed.duePushCount)) next.duePushCount = parsed.duePushCount
         if (typeof parsed.duePushCountDate === 'string') next.duePushCountDate = parsed.duePushCountDate
+        if (parsed.wrongPass && typeof parsed.wrongPass === 'object') {
+          if (typeof parsed.wrongPass.date === 'string') next.wrongPass.date = parsed.wrongPass.date
+          if (Array.isArray(parsed.wrongPass.asked)) next.wrongPass.asked = parsed.wrongPass.asked.filter((item) => typeof item === 'string')
+        }
         if (parsed.weekly && typeof parsed.weekly === 'object') {
           if (Number.isFinite(parsed.weekly.lastAt)) next.weekly.lastAt = parsed.weekly.lastAt
           if (Number.isFinite(parsed.weekly.lastAttemptAt)) next.weekly.lastAttemptAt = parsed.weekly.lastAttemptAt
@@ -1154,6 +1164,9 @@ export function apply(ctx, config) {
       )
     }
     state.dailyCounters = freshCounters()
+    // A new day restarts the phase order and the wrong-word pass.
+    state.phase = 'new'
+    state.wrongPass = { date: today, asked: [] }
     state.quota = null
     state.lastTickAt = Date.now()
     saveLedger()
@@ -1162,6 +1175,24 @@ export function apply(ctx, config) {
 
   function isNewWord(word) {
     return word.lastResultAt === null
+  }
+
+  /** How many new words may still be asked today (0 = no daily cap). */
+  function newWordsLeft() {
+    const remainingNew = entries().filter((word) => isNewWord(word)).length
+    const limit = settings.dailyNewLimit
+    if (limit <= 0) return remainingNew
+    return Math.min(remainingNew, Math.max(0, limit - (state.dailyCounters.new || 0)))
+  }
+
+  /** The day's wrong-word pass bookkeeping (each wrong word once a day). */
+  function wrongPassState() {
+    const today = todayKey()
+    if (!state.wrongPass || state.wrongPass.date !== today) {
+      state.wrongPass = { date: today, asked: [] }
+    }
+    if (!Array.isArray(state.wrongPass.asked)) state.wrongPass.asked = []
+    return state.wrongPass
   }
 
   function blockFor(word) {
@@ -1211,6 +1242,12 @@ export function apply(ctx, config) {
     if (state.focus && state.focus.mode === 'wrong') {
       if (!Array.isArray(state.focus.asked)) state.focus.asked = []
       if (!state.focus.asked.includes(word.word)) state.focus.asked.push(word.word)
+    }
+    // The daily wrong pass counts a word as "done for today" even when the user
+    // starts it manually: the automatic pass must not ask it again.
+    if (state.phase === 'wrong' || state.phase === 'wrong-focus') {
+      const pass = wrongPassState()
+      if (!pass.asked.includes(word.word)) pass.asked.push(word.word)
     }
     word.lastAskedAt = Date.now()
     state.pendingWord = word.word
@@ -1369,13 +1406,42 @@ export function apply(ctx, config) {
     return picked
   }
 
-  function buildQueue(now = Date.now()) {
-    if (state.focus && state.focus.mode === 'wrong') return buildWrongQueue(now)
-    const due = dueNowList(now)
-    const dueNew = due.filter((word) => isNewWord(word))
+  // ── Daily phases (v2.7.0) ────────────────────────────────────────────────
+  // The user's model of a study day:
+  //   1. new   — the words read from images: up to dailyNewLimit a day;
+  //   2. wrong — whatever was answered wrong joins the wrong pool, which is
+  //              walked once per day right after the new words;
+  //   3. review— the due spaced reviews of the correct / doubtful tracks.
+  // Phases never mix in one batch any more, so "new words" and "reviews" stay
+  // clearly separated and a review backlog cannot eat the new-word budget.
+  function buildPhaseQueue(now = Date.now()) {
+    // Phase 1: today's new words (priority ones first).
+    const newLeft = newWordsLeft()
+    if (newLeft > 0) {
+      const fresh = entries()
+        .filter((word) => isNewWord(word))
+        .sort((a, b) => Number(isPriority(b)) - Number(isPriority(a)) || a.dueAt - b.dueAt)
+        .slice(0, Math.min(newLeft, cfg.queueSize))
+      if (fresh.length > 0) return { phase: 'new', queue: fresh.map((word) => word.word) }
+    }
+    // Phase 2: the daily wrong-word pass (each wrong word once a day).
+    if (cfg.wrongPassPerDay !== false) {
+      const pass = wrongPassState()
+      const askedSet = new Set(pass.asked)
+      const wrongWords = entries()
+        .filter((word) => word.tier === 'wrong' && !isNewWord(word) && !askedSet.has(word.word) && !hitDailyCap(word, now))
+        .sort((a, b) => (b.errors || 0) - (a.errors || 0) || (b.lastErrorAt || 0) - (a.lastErrorAt || 0))
+        .slice(0, cfg.queueSize)
+      if (wrongWords.length > 0) return { phase: 'wrong', queue: wrongWords.map((word) => word.word) }
+    }
+    // Phase 3: the due spaced reviews (weakest track first). Wrong words that
+    // already had their pass today are not asked again by the schedule.
+    const pass = wrongPassState()
+    const askedSet = new Set(pass.asked)
+    const due = dueNowList(now).filter((word) => !isNewWord(word))
     const reviewsByTier = { wrong: [], fuzzy: [], ok: [] }
     for (const word of due) {
-      if (isNewWord(word)) continue
+      if (word.tier === 'wrong' && askedSet.has(word.word)) continue
       const tier = word.tier === 'wrong' || word.tier === 'fuzzy' ? word.tier : 'ok'
       reviewsByTier[tier].push(word)
     }
@@ -1385,35 +1451,18 @@ export function apply(ctx, config) {
       )
     }
     const reviews = [...reviewsByTier.wrong, ...reviewsByTier.fuzzy, ...reviewsByTier.ok]
-    const fresh = dueNew.sort(
-      (a, b) => Number(isPriority(b)) - Number(isPriority(a)) || a.dueAt - b.dueAt,
-    )
-    const newQuota = Math.min(cfg.newWordsPerBatch, cfg.queueSize)
-    const picked = []
-    const seen = new Set()
-    const take = (word) => {
-      if (picked.length >= cfg.queueSize) return false
-      if (seen.has(word.word)) return false
-      seen.add(word.word)
-      picked.push(word.word)
-      return true
+    return { phase: 'review', queue: reviews.slice(0, cfg.queueSize).map((word) => word.word) }
+  }
+
+  function buildQueue(now = Date.now()) {
+    // The manual wrong pass (v2.6.0) bypasses the phases on purpose.
+    if (state.focus && state.focus.mode === 'wrong') {
+      state.phase = 'wrong-focus'
+      return buildWrongQueue(now)
     }
-    // 1. The reserved new-word slots come first.
-    for (const word of fresh) {
-      if (picked.length >= newQuota) break
-      take(word)
-    }
-    // 2. Due reviews, weakest track first.
-    for (const word of reviews) {
-      if (picked.length >= cfg.queueSize) break
-      take(word)
-    }
-    // 3. More new words only when the review side ran out.
-    for (const word of fresh) {
-      if (picked.length >= cfg.queueSize) break
-      take(word)
-    }
-    return picked
+    const built = buildPhaseQueue(now)
+    state.phase = built.phase
+    return built.queue
   }
 
   // Pick the next word in queue order; a word whose daily quota is exhausted is
@@ -1445,6 +1494,16 @@ export function apply(ctx, config) {
         const done = finishWrongSession()
         goIdle({ kind: 'wrong-done', count: done.asked, remaining: done.remaining })
         return { ok: false, reason: 'empty' }
+      }
+      // New words are waiting but today's new-word quota is used up: that is the
+      // quota stop, not "nothing to do".
+      if (
+        settings.dailyNewLimit > 0
+        && newWordsLeft() === 0
+        && entries().some((word) => isNewWord(word))
+      ) {
+        setQuotaStopped({ kind: 'new', used: state.dailyCounters.new, limit: settings.dailyNewLimit })
+        return { ok: false, reason: 'quota', quota: state.quota }
       }
       goIdle({ kind: entries().length === 0 ? 'empty' : 'no-due', count: 0 })
       return { ok: false, reason: 'empty' }
@@ -2000,7 +2059,11 @@ export function apply(ctx, config) {
     // imported from a different session, the queue waits for Start there.
     if (!selectedSessionId() && typeof sessionId === 'string' && sessionId) rememberSelected(sessionId)
     const routed = selectedSessionId()
-    state.queue = keys.slice(0, cfg.queueSize)
+    // Phase 1 is capped by the daily new-word budget: an import after the day's
+    // 20 new words must not ask more of them today.
+    const allowedToday = newWordsLeft()
+    const startable = keys.slice(0, Math.min(cfg.queueSize, allowedToday))
+    state.queue = startable
     state.queueCreatedAt = now
     state.pendingWord = null
     state.pendingCounted = false
@@ -2021,6 +2084,23 @@ export function apply(ctx, config) {
         words: keys,
         added: accepted.map((item) => item.word),
         queue: state.queue.slice(),
+        routed,
+        ...meta,
+      }
+    }
+    if (startable.length === 0) {
+      // Today's new-word budget is already spent: keep the words for tomorrow.
+      const block = { kind: 'new', used: state.dailyCounters.new, limit: settings.dailyNewLimit }
+      state.loop = 'stopped'
+      state.quota = { ...block, message: quotaMessage(block), at: Date.now() }
+      saveLedger()
+      return {
+        ok: true,
+        blocked: true,
+        added: accepted.map((item) => item.word),
+        words: keys,
+        queue: [],
+        quota: state.quota,
         routed,
         ...meta,
       }
@@ -2600,6 +2680,8 @@ export function apply(ctx, config) {
     if (settings.qqDuePush === false || cfg.qqDuePush !== true) return
     if (cfg.qqDuePushMaxPerDay <= 0) return
     if (state.loop === 'running') return
+    // The day's new words come first; pushing reviews must not jump that queue.
+    if (newWordsLeft() > 0) return
     const now = Date.now()
     const hour = new Date(now).getHours()
     if (cfg.qqDuePushToHour > cfg.qqDuePushFromHour) {
@@ -3124,6 +3206,16 @@ export function apply(ctx, config) {
       focus: state.focus && state.focus.mode === 'wrong'
         ? { mode: 'wrong', asked: (state.focus.asked || []).length, at: state.focus.at }
         : null,
+      phase: state.phase || 'new',
+      phaseInfo: {
+        newAsked: state.dailyCounters.new || 0,
+        newLimit: settings.dailyNewLimit,
+        newLeft: newWordsLeft(),
+        newWaiting: all.filter((word) => isNewWord(word)).length,
+        wrongPool: all.filter((word) => word.tier === 'wrong' && !isNewWord(word)).length,
+        wrongAskedToday: wrongPassState().asked.length,
+        wrongPassEnabled: cfg.wrongPassPerDay !== false,
+      },
       wrongAvailable: all.filter((word) => word.tier === 'wrong' && !isNewWord(word)).length,
       weekly: {
         lastAt: state.weekly.lastAt,
