@@ -1673,5 +1673,20 @@ assert.equal(tagOtherLedger.words.tango.freq, 'high', 'tagging works outside the
 assert.equal(tagOtherLedger.words.uniform.freq, 'low')
 console.log('PASS frequency tagging: works from a session that is not the review target')
 
+// ── 53. Tagging batches can be sized with limit ─────────────────────────
+const batchDir = join(root, 'freq-batch')
+const batchEnv = freshEnv(batchDir)
+await batchEnv.tools.get('vocab_import').execute({ words: 'alpha, beta, gamma, delta' }, { agent: batchEnv.agent })
+const batchTool = batchEnv.tools.get('vocab_tag_frequency')
+const firstBatch = await batchTool.execute({ limit: 2 }, { agent: batchEnv.agent })
+assert.equal(firstBatch.words.length, 2, 'limit caps the batch size')
+fire(batchEnv, answerText(`FREQ: ${firstBatch.words.map((word) => `${word}:normal`).join(', ')}`))
+await settle()
+const secondBatch = await batchTool.execute({ limit: 2 }, { agent: batchEnv.agent })
+assert.equal(secondBatch.words.length, 2, 'the next batch skips the already tagged words')
+const batchLedger = loadLedger(batchDir)
+for (const word of firstBatch.words) assert.equal(batchLedger.words[word].freqTagged, true)
+console.log('PASS tagging batches: limit sizes the batch and tagged words leave the queue')
+
 rmSync(root, { recursive: true, force: true })
 console.log('\nALL CHECKS PASSED')

@@ -2761,15 +2761,26 @@ export function apply(ctx, config) {
     () => ctx.tools.register({
       name: 'vocab_tag_frequency',
       description:
-        'Exam-frequency tagging pass for the waiting new words. Returns up to 40 never-asked words that have no model frequency tag yet; reply with exactly one line "FREQ: word:high, word:normal, word:low, …" using only the listed words. Tagging lets the daily new-word phase ask exam high-frequency words first. Call it again for the next batch if the user wants all waiting words tagged.',
-      parameters: { type: 'object', properties: {}, additionalProperties: false },
+        'Exam-frequency tagging pass for the waiting new words. Returns up to `limit` (default 40, max 200) never-asked words that have no model frequency tag yet; reply with exactly one line "FREQ: word:high, word:normal, word:low, …" using only the listed words. Tagging lets the daily new-word phase ask exam high-frequency words first. Call it again for the next batch if the user wants all waiting words tagged.',
+      parameters: {
+        type: 'object',
+        properties: {
+          limit: {
+            type: 'number',
+            description: 'How many words to tag in this batch (1–200, default 40). Use a larger batch to tag a big backlog in fewer calls.',
+          },
+        },
+        additionalProperties: false,
+      },
       output: toolOutput,
-      async execute(_args, exec) {
+      async execute(args, exec) {
         const callerId = sessionIdOfAgent(exec && exec.agent) || ''
+        const requested = Number(args && args.limit)
+        const limit = Number.isFinite(requested) ? Math.min(200, Math.max(1, Math.trunc(requested))) : 40
         const words = entries()
           .filter((word) => isNewWord(word) && word.freqTagged !== true)
           .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
-          .slice(0, 40)
+          .slice(0, limit)
         if (words.length === 0) {
           return { ok: true, message: 'Every waiting new word already has an exam-frequency tag. Nothing to tag.' }
         }
