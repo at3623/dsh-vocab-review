@@ -74,6 +74,8 @@
         autoContinue: true
         # Deprecated since v2.7.0 (phases replaced per-batch mixing); kept for compatibility.
         newWordsPerBatch: 2
+        # frequency = ask exam high-frequency new words first (default); import = import order.
+        newWordOrder: frequency
         maxRepsPerDay: 3
         wrongPassPerDay: true
         wrongInject: 2

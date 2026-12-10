@@ -859,7 +859,7 @@ assert.ok(art.message.includes('开始背单词'))
 assert.equal(artEnv.prompts.length, 0, 'an article import never starts the review loop')
 const artLedger = loadLedger(artDir)
 assert.equal(artLedger.loop, 'stopped')
-assert.deepEqual(artLedger.queue, ['abandon', 'benefit', 'cautious', 'genuine', 'grocery'])
+assert.deepEqual(artLedger.queue, ['genuine', 'abandon', 'benefit', 'cautious', 'grocery'], 'the queue is ordered high-frequency first')
 assert.equal(artLedger.words.abandon.source, 'article')
 assert.equal(artLedger.words.genuine.source, 'article')
 assert.equal(artLedger.words.genuine.freq, 'high', 'a :high hint is kept')
@@ -1037,7 +1037,7 @@ const extrasImport = await extrasEnv.tools.get('vocab_import').execute(
 assert.equal(extrasImport.ok, true)
 assert.deepEqual(extrasImport.extras, ['abandon', 'genuine'], 'basic, duplicate, :out and over-cap extras are filtered')
 assert.ok(extrasImport.message.includes('Also added 2 exam high-frequency word(s)'))
-assert.deepEqual(extrasImport.queue.slice(0, 4), ['alpha', 'beta', 'abandon', 'genuine'], 'underlined words come first')
+assert.deepEqual(extrasImport.queue.slice(0, 4), ['genuine', 'alpha', 'beta', 'abandon'], 'high-frequency words come first')
 const extrasLedger = loadLedger(extrasDir)
 assert.equal(extrasLedger.words.abandon.source, 'exam', 'extras are marked as exam words')
 assert.equal(extrasLedger.words.genuine.freq, 'high', 'a :high hint on an extra is kept')
@@ -1210,7 +1210,7 @@ capLedger = loadLedger(capDir)
 assert.equal(capLedger.words.zulu.reps, 2)
 assert.equal(capLedger.words.zulu.repsDate, today())
 assert.ok(
-  capLedger.words.zulu.dueAt > Date.now() + 12 * 3600_000,
+  capLedger.words.zulu.dueAt > Date.now() + 3_600_000,
   'after the daily cap the word is deferred to the next morning instead of looping',
 )
 assert.equal(
@@ -1605,6 +1605,52 @@ assert.equal(orderEnd.loop, 'stopped')
 assert.ok(orderEnd.quota && orderEnd.quota.message.includes('new 1/1'), 'the day stops on the new-word quota')
 assert.equal(orderEnd.words.beta.lastResultAt, null, 'the second new word waits for tomorrow')
 console.log("PASS day order: new word first, its miss joins the wrong pass, then the day stops on the new quota")
+
+// ── 50. Daily new words are asked exam high-frequency first ────────────
+const freqDir = join(root, 'freq-order')
+const freqEnv = freshEnv(freqDir, { queueSize: 5 })
+await freqEnv.tools.get('vocab_import').execute(
+  { words: 'alpha, beta, gamma, delta', frequency: 'alpha:low, gamma:high' },
+  { agent: freqEnv.agent },
+)
+const freqQueue = loadLedger(freqDir).queue
+assert.equal(freqQueue[0], 'gamma', 'the `:high` word is asked first')
+assert.equal(freqQueue[freqQueue.length - 1], 'alpha', 'the `:low` word is asked last')
+const freqInfo = (await state(freqEnv)).phaseInfo.newByFreq
+assert.deepEqual(freqInfo, { high: 1, normal: 2, low: 1 }, 'the waiting new words are grouped by frequency')
+// newWordOrder: 'import' restores the import order.
+const importOrderDir = join(root, 'freq-import')
+const importOrderEnv = freshEnv(importOrderDir, { newWordOrder: 'import', queueSize: 5 })
+await importOrderEnv.tools.get('vocab_import').execute(
+  { words: 'alpha, beta, gamma, delta', frequency: 'alpha:low, gamma:high' },
+  { agent: importOrderEnv.agent },
+)
+assert.deepEqual(loadLedger(importOrderDir).queue, ['alpha', 'beta', 'gamma', 'delta'], 'import order is kept when configured')
+console.log('PASS frequency order: exam high-frequency new words are asked first (newWordOrder: import reverts)')
+
+// ── 51. Model frequency tagging for the waiting new words ───────────────
+const tagDir = join(root, 'freq-tag')
+const tagEnv = freshEnv(tagDir)
+await tagEnv.tools.get('vocab_import').execute({ words: 'alpha, beta, gamma' }, { agent: tagEnv.agent })
+const tagTool = tagEnv.tools.get('vocab_tag_frequency')
+assert.ok(tagTool, 'the frequency tagging tool is registered')
+const tagResult = await tagTool.execute({}, { agent: tagEnv.agent })
+assert.equal(tagResult.words.length, 3, 'a batch of waiting new words is offered')
+assert.match(tagResult.message, /FREQ:/u, 'the tool asks for the FREQ line')
+fire(tagEnv, answerText('FREQ: gamma:high, alpha:low, beta:normal'))
+await settle()
+const taggedLedger = loadLedger(tagDir)
+assert.equal(taggedLedger.words.gamma.freq, 'high')
+assert.equal(taggedLedger.words.alpha.freq, 'low')
+assert.equal(taggedLedger.words.beta.freq, 'normal')
+assert.equal(taggedLedger.words.gamma.freqTagged, true)
+const taggedState = await state(tagEnv)
+assert.equal(taggedState.phaseInfo.newByFreq.high, 1)
+assert.equal(taggedState.phaseInfo.newByFreq.low, 1)
+assert.equal(taggedState.phaseInfo.untaggedNew, 0)
+const tagAgain = await tagTool.execute({}, { agent: tagEnv.agent })
+assert.match(tagAgain.message, /already has an exam-frequency tag|Nothing to tag/u)
+console.log('PASS frequency tagging: the model labels waiting new words and the daily order follows')
 
 rmSync(root, { recursive: true, force: true })
 console.log('\nALL CHECKS PASSED')

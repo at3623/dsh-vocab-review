@@ -49,6 +49,10 @@ const DEFAULTS = {
   // of words while hundreds of imported words wait forever. 0 = old behaviour
   // (reviews first, new words only when no review is due).
   newWordsPerBatch: 2,
+  // Order of the daily new-word phase: 'frequency' asks exam high-frequency
+  // words first (model :high hints, then the heuristic), 'import' keeps the
+  // import/creation order. The weekly FOCUS priority always comes first.
+  newWordOrder: 'frequency',
   // A word is not asked more than this many times in one day; after that its
   // next review is deferred to the next morning. 0 = unlimited.
   maxRepsPerDay: 3,
@@ -213,6 +217,7 @@ function resolveConfig(config) {
     wrongInject: clampInt(raw.wrongInject, 0, 10, DEFAULTS.wrongInject),
     retryDelayMinutes: clampNum(raw.retryDelayMinutes, 0.1, 1440, DEFAULTS.retryDelayMinutes),
     newWordsPerBatch: clampInt(raw.newWordsPerBatch, 0, 20, DEFAULTS.newWordsPerBatch),
+    newWordOrder: raw.newWordOrder === 'import' ? 'import' : DEFAULTS.newWordOrder,
     maxRepsPerDay: clampInt(raw.maxRepsPerDay, 0, 20, DEFAULTS.maxRepsPerDay),
     verifyAnswers: raw.verifyAnswers === false ? false : DEFAULTS.verifyAnswers,
     vetoMode: raw.vetoMode === 'wrong' ? 'wrong' : DEFAULTS.vetoMode,
@@ -330,8 +335,7 @@ function sharesMeaningChar(answer, target) {
 
 function splitWords(raw) {
   const list = Array.isArray(raw) ? raw : String(raw ?? '').split(/[\n,;，、]+/)
-  const seen = new Set()
-  const words = []
+  const byWord = new Map()
   for (const item of list) {
     let text = String(item)
     let flag = ''
@@ -341,12 +345,19 @@ function splitWords(raw) {
       text = text.slice(0, flagMatch.index)
     }
     const word = normalizeWord(text)
-    if (!/^[a-z][a-z'-]*$/.test(word) || word.length > 40 || seen.has(word)) continue
-    seen.add(word)
+    if (!/^[a-z][a-z'-]*$/.test(word) || word.length > 40) continue
     const freq = flag === 'high' || flag === 'normal' || flag === 'low' ? flag : ''
-    words.push({ word, flag, freq })
+    const existing = byWord.get(word)
+    if (existing) {
+      // "words: alpha, gamma" plus "frequency: alpha:low, gamma:high" must keep
+      // the hint even though the word appears twice.
+      if (freq && !existing.freq) existing.freq = freq
+      if (flag && !existing.flag) existing.flag = flag
+      continue
+    }
+    byWord.set(word, { word, flag, freq })
   }
-  return words
+  return [...byWord.values()]
 }
 
 // Exam levels an article import can target. The model knows these word lists;
@@ -450,6 +461,7 @@ export function apply(ctx, config) {
       duePushCountDate: '',
       focus: null,
       phase: 'new',
+      freqTag: null,
       wrongPass: { date: '', asked: [] },
       weekly: {
         lastAt: null,
@@ -492,6 +504,7 @@ export function apply(ctx, config) {
       lapses: Number.isFinite(value.lapses) ? value.lapses : 0,
       reps: Number.isFinite(value.reps) ? value.reps : 0,
       repsDate: typeof value.repsDate === 'string' ? value.repsDate : '',
+      freqTagged: value.freqTagged === true,
       // Three review tracks: 'ok' (答案对), 'fuzzy' (存疑), 'wrong' (答错).
       // A never-asked word has no track yet ('new').
       tier: inferTier(value),
@@ -1426,6 +1439,23 @@ export function apply(ctx, config) {
     return picked
   }
 
+  const FREQ_RANK = { high: 3, normal: 2, low: 1 }
+
+  // New-word order: the weekly FOCUS words first, then (by default) exam
+  // high-frequency words (model `:high` hints / the heuristic), then the older
+  // imports. `newWordOrder: 'import'` keeps the import order instead.
+  function newWordComparator(a, b) {
+    const pa = isPriority(a) ? 1 : 0
+    const pb = isPriority(b) ? 1 : 0
+    if (pa !== pb) return pb - pa
+    if (cfg.newWordOrder === 'frequency') {
+      const fa = FREQ_RANK[a.freq] || 2
+      const fb = FREQ_RANK[b.freq] || 2
+      if (fa !== fb) return fb - fa
+    }
+    return (a.createdAt || 0) - (b.createdAt || 0) || (a.dueAt || 0) - (b.dueAt || 0)
+  }
+
   // ── Daily phases (v2.7.0) ────────────────────────────────────────────────
   // The user's model of a study day:
   //   1. new   — the words read from images: up to dailyNewLimit a day;
@@ -1440,7 +1470,7 @@ export function apply(ctx, config) {
     if (newLeft > 0) {
       const fresh = entries()
         .filter((word) => isNewWord(word))
-        .sort((a, b) => Number(isPriority(b)) - Number(isPriority(a)) || a.dueAt - b.dueAt)
+        .sort(newWordComparator)
         .slice(0, Math.min(newLeft, cfg.queueSize))
       if (fresh.length > 0) return { phase: 'new', queue: fresh.map((word) => word.word) }
     }
@@ -1927,7 +1957,19 @@ export function apply(ctx, config) {
     const now = Date.now()
     const seen = new Set()
     const candidates = []
+    const byWord = new Map()
     for (const item of parsed) {
+      const existing = byWord.get(item.word)
+      if (!existing) {
+        byWord.set(item.word, item)
+        continue
+      }
+      // A frequency/scope hint passed after the plain word still counts
+      // ("words: alpha, gamma" + "frequency: alpha:low" must keep the hints).
+      if (item.freq && !existing.freq) existing.freq = item.freq
+      if (item.flag && !existing.flag) existing.flag = item.flag
+    }
+    for (const item of byWord.values()) {
       if (seen.has(item.word)) continue
       seen.add(item.word)
       candidates.push(item)
@@ -1949,6 +1991,7 @@ export function apply(ctx, config) {
       const existing = state.words[item.word]
       if (existing) {
         existing.freq = classifyFrequency(item.word, item.freq || existing.freq)
+        if (item.freq) existing.freqTagged = true
         existing.display = item.word
         if (article) existing.source = 'article'
         existingKeys.push(item.word)
@@ -1966,6 +2009,7 @@ export function apply(ctx, config) {
         meaning: '',
         meanings: [],
         freq: classifyFrequency(item.word, item.freq),
+        freqTagged: Boolean(item.freq),
         stage: 0,
         ease: 1,
         dueAt: now,
@@ -2028,6 +2072,7 @@ export function apply(ctx, config) {
           meaning: '',
           meanings: [],
           freq: classifyFrequency(item.word, item.freq),
+          freqTagged: Boolean(item.freq),
           stage: 0,
           ease: 1,
           dueAt: now,
@@ -2095,7 +2140,12 @@ export function apply(ctx, config) {
     // Phase 1 is capped by the daily new-word budget: an import after the day's
     // 20 new words must not ask more of them today.
     const allowedToday = newWordsLeft()
-    const startable = keys.slice(0, Math.min(cfg.queueSize, allowedToday))
+    const startable = keys
+      .map((key) => state.words[key])
+      .filter(Boolean)
+      .sort(newWordComparator)
+      .slice(0, Math.min(cfg.queueSize, allowedToday))
+      .map((word) => word.word)
     state.queue = startable
     state.queueCreatedAt = now
     state.pendingWord = null
@@ -2155,10 +2205,11 @@ export function apply(ctx, config) {
   // ── Per-agent prompt injection ───────────────────────────────────────────
   const IMPORT_SECTION = [
     '[Vocabulary review plugin]',
-    'When the user uploads an English worksheet/word-list image WITH underlined words, read the image, extract every underlined English word (base form only), and call vocab_import once with the words comma-separated. When the same image also contains exam high-frequency words that are not underlined, pass them in the same call as `extra` (base form, comma-separated; `:out` for words outside the target exam) — never invent words that are not in the image. Never repeat or store the image; the plugin keeps only the word list.',
+    'When the user uploads an English worksheet/word-list image WITH underlined words, read the image, extract every underlined English word (base form only), and call vocab_import once with the words comma-separated. When the same image also contains exam high-frequency words that are not underlined, pass them in the same call as `extra` (base form, comma-separated; `:out` for words outside the target exam) — never invent words that are not in the image. Never repeat or store the image; the plugin keeps only the word list. If you can tell which underlined words are high-frequency in the target exam, pass exam-frequency hints in `frequency` (e.g. `abandon:high, benefit:low`) — the daily new words are asked high-frequency-first, so these hints decide the order.',
     'When the user uploads a plain article / reading-passage / news image with NO underlines, call vocab_import_article instead: pick the words in the text that are HIGH-FREQUENCY IN REAL EXAMS for the target level (default CET-4; 高考/四级/六级/考研 when the user says so — pass exam: gaokao|cet4|cet6|kaoyan). Do NOT pick a word merely because it repeats in this article, and never pass every word. Skip proper nouns and rare/literary words (or mark them :out), mark core high-frequency items :high. The plugin filters basic words, caps the batch, and does not start the loop.',
     'When the user pastes an article as text, extract its exam-high-frequency words the same way and call vocab_import_article; a plain word list still goes to vocab_import.',
     'When the user asks to start/continue vocabulary review, call vocab_start instead of inventing words.',
+    'When the user asks to rank the waiting new words by exam frequency (e.g. 「按考试频率排一下新词」「标一下高频词」), call vocab_tag_frequency, reply with exactly the FREQ line it asks for, and tell the user how many words were tagged.',
   ].join('\n')
 
   const REVIEW_PROTOCOL = [
@@ -2293,11 +2344,53 @@ export function apply(ctx, config) {
     return { verdict, word: pair[1], meaning: pair[2] }
   }
 
+  // Exam-frequency tagging pass: the model labels waiting new words so the daily
+  // new-word phase can ask them high-frequency-first. The plugin only accepts
+  // the words it offered in the same batch.
+  function parseFreqTags(text, allowed) {
+    const match = /^\s*FREQ\s*[:：]\s*(.+)$/im.exec(text)
+    if (!match) return null
+    const set = new Set(Array.isArray(allowed) ? allowed : [])
+    const tags = []
+    for (const piece of match[1].split(/[,，、;；]+/)) {
+      const pair = /^\s*([A-Za-z][A-Za-z'’-]*)\s*[:：]\s*(high|normal|low)\s*$/iu.exec(piece)
+      if (!pair) continue
+      const key = normalizeWord(pair[1])
+      if (!set.has(key)) continue
+      tags.push({ key, freq: pair[2].toLowerCase() })
+    }
+    return tags.length > 0 ? tags : null
+  }
+
+  function applyFreqTags(tags) {
+    let applied = 0
+    for (const { key, freq } of tags) {
+      const word = state.words[key]
+      if (!word) continue
+      word.freq = freq
+      word.freqTagged = true
+      applied += 1
+    }
+    state.freqTag = null
+    markTick()
+    saveLedger()
+    ctx.logger?.info?.(`${PLUGIN}: [freq] model tagged ${applied} waiting new word(s)`)
+    return applied
+  }
+
   function handleAssistantText(text, session) {
     if (!text) return
     const sessionId = session && typeof session.id === 'string' ? session.id : undefined
     const routed = routedSessionId()
     if (routed && sessionId && sessionId !== routed) return
+    // A pending frequency-tagging batch is answered with a FREQ line.
+    if (state.freqTag && sessionId === state.freqTag.sessionId) {
+      const tags = parseFreqTags(text, state.freqTag.words)
+      if (tags) {
+        applyFreqTags(tags)
+        return
+      }
+    }
     // A pending weekly report is answered in prose, not with grade lines.
     if (state.weekly.pendingAt && sessionId && sessionId === state.weekly.pendingSessionId) {
       const weekly = parseWeeklyReport(text)
@@ -2376,7 +2469,8 @@ export function apply(ctx, config) {
           },
           frequency: {
             type: 'string',
-            description: 'Optional frequency hints: "high", "low", "normal", or comma-separated word:high pairs.',
+            description:
+              'Optional exam-frequency hints: "high", "low", "normal", or comma-separated word:high pairs. The daily new words are asked high-frequency-first, so tag the words that are high-frequency in the target exam.',
           },
           extra: {
             type: 'string',
@@ -2659,6 +2753,34 @@ export function apply(ctx, config) {
       },
     }),
     `${PLUGIN}: vocab_review_wrong tool`,
+  )
+
+  ctx.effect(
+    () => ctx.tools.register({
+      name: 'vocab_tag_frequency',
+      description:
+        'Exam-frequency tagging pass for the waiting new words. Returns up to 40 never-asked words that have no model frequency tag yet; reply with exactly one line "FREQ: word:high, word:normal, word:low, …" using only the listed words. Tagging lets the daily new-word phase ask exam high-frequency words first. Call it again for the next batch if the user wants all waiting words tagged.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      output: toolOutput,
+      async execute(_args, exec) {
+        const callerId = sessionIdOfAgent(exec && exec.agent) || ''
+        const words = entries()
+          .filter((word) => isNewWord(word) && word.freqTagged !== true)
+          .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
+          .slice(0, 40)
+        if (words.length === 0) {
+          return { ok: true, message: 'Every waiting new word already has an exam-frequency tag. Nothing to tag.' }
+        }
+        state.freqTag = { at: Date.now(), sessionId: callerId, words: words.map((word) => word.word) }
+        saveLedger()
+        return {
+          ok: true,
+          message: `Tag these ${words.length} waiting new words by exam frequency. Reply with exactly one line and nothing else: "FREQ: word:high, word:normal, word:low, …" — only these words.\nwords: ${words.map((word) => `${word.word}(${word.freq})`).join(', ')}`,
+          words: words.map((word) => word.word),
+        }
+      },
+    }),
+    `${PLUGIN}: vocab_tag_frequency tool`,
   )
 
   // ── Reminders (timestamp comparison, at most N per day) ──────────────────
@@ -3245,6 +3367,17 @@ export function apply(ctx, config) {
         newLimit: settings.dailyNewLimit,
         newLeft: newWordsLeft(),
         newWaiting: all.filter((word) => isNewWord(word)).length,
+        untaggedNew: all.filter((word) => isNewWord(word) && word.freqTagged !== true).length,
+        newByFreq: all
+          .filter((word) => isNewWord(word))
+          .reduce(
+            (acc, word) => {
+              const key = word.freq === 'high' || word.freq === 'low' ? word.freq : 'normal'
+              acc[key] += 1
+              return acc
+            },
+            { high: 0, normal: 0, low: 0 },
+          ),
         wrongPool: all.filter((word) => word.tier === 'wrong' && !isNewWord(word)).length,
         wrongAskedToday: wrongPassState().asked.length,
         wrongPassEnabled: cfg.wrongPassPerDay !== false,

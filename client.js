@@ -64,6 +64,12 @@ window.__ModuleLoader__.load({
       phaseNew: 'new words',
       phaseWrong: 'wrong-word pass',
       phaseReview: 'due reviews',
+      phaseFreq: 'waiting',
+      phaseHigh: 'high',
+      phaseNormal: 'mid',
+      phaseLow: 'low',
+      freqUntagged: 'New words without an exam-frequency tag:',
+      freqUntaggedHint: 'ask me in chat to “tag the new words by exam frequency”.',
       weeklyTitle: 'Weekly review',
       weeklyNone: 'No weekly review yet — generate one after a few days of study.',
       weeklyPending: 'Generating the weekly review…',
@@ -193,6 +199,12 @@ window.__ModuleLoader__.load({
       phaseNew: '新词',
       phaseWrong: '错词复习',
       phaseReview: '待复习',
+      phaseFreq: '待学',
+      phaseHigh: '高',
+      phaseNormal: '中',
+      phaseLow: '低',
+      freqUntagged: '还有新词没有考试频率标签：',
+      freqUntaggedHint: '在对话里说「给新词标一下考试频率」即可让模型标一遍。',
       weeklyTitle: '本周复盘',
       weeklyNone: '还没有周报：学几天后点「生成本周复盘」。',
       weeklyPending: '正在生成本周复盘…',
@@ -982,7 +994,18 @@ window.__ModuleLoader__.load({
             ? h(
                 'div',
                 { className: 'vr-counters', 'aria-live': 'polite' },
-                `${t('phaseToday')}: ${t('phaseNew')} ${phaseInfo.newAsked}/${phaseInfo.newLimit > 0 ? phaseInfo.newLimit : '∞'} · ${t('phaseWrong')} ${phaseInfo.wrongAskedToday}/${phaseInfo.wrongPool} · ${t('phaseReview')} ${snapshot.dueNow}`,
+                `${t('phaseToday')}: ${t('phaseNew')} ${phaseInfo.newAsked}/${phaseInfo.newLimit > 0 ? phaseInfo.newLimit : '∞'} · ${t('phaseWrong')} ${phaseInfo.wrongAskedToday}/${phaseInfo.wrongPool} · ${t('phaseReview')} ${snapshot.dueNow}${
+                  phaseInfo.newByFreq
+                    ? ` · ${t('phaseFreq')} ${t('phaseHigh')} ${phaseInfo.newByFreq.high} / ${t('phaseNormal')} ${phaseInfo.newByFreq.normal} / ${t('phaseLow')} ${phaseInfo.newByFreq.low}`
+                    : ''
+                }`,
+              )
+            : null,
+          phaseInfo && phaseInfo.untaggedNew > 0
+            ? h(
+                'div',
+                { className: 'vr-hint' },
+                `${t('freqUntagged')} ${phaseInfo.untaggedNew} — ${t('freqUntaggedHint')}`,
               )
             : null,
           weekly
