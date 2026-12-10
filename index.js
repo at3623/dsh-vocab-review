@@ -57,6 +57,10 @@ const DEFAULTS = {
   // A mismatch is scheduled as wrong: the model alone must not decide that a
   // different meaning is an acceptable answer.
   verifyAnswers: true,
+  // What to do when the model says ✅ but the gloss comparison says the answer is
+  // a different meaning: 'fuzzy' records half-known and learns the wording (a
+  // synonym such as 雇佣/雇用 is not a mistake), 'wrong' keeps the old strict veto.
+  vetoMode: 'fuzzy',
   // A plain article image yields many candidates; cap how many words one
   // article import may add (basic everyday words are filtered out entirely).
   articleMaxWords: 20,
@@ -211,6 +215,7 @@ function resolveConfig(config) {
     newWordsPerBatch: clampInt(raw.newWordsPerBatch, 0, 20, DEFAULTS.newWordsPerBatch),
     maxRepsPerDay: clampInt(raw.maxRepsPerDay, 0, 20, DEFAULTS.maxRepsPerDay),
     verifyAnswers: raw.verifyAnswers === false ? false : DEFAULTS.verifyAnswers,
+    vetoMode: raw.vetoMode === 'wrong' ? 'wrong' : DEFAULTS.vetoMode,
     articleMaxWords: clampInt(raw.articleMaxWords, 1, 100, DEFAULTS.articleMaxWords),
     includeHighFreq: raw.includeHighFreq === false ? false : DEFAULTS.includeHighFreq,
     examLevel: normalizeExamLevel(raw.examLevel, DEFAULTS.examLevel),
@@ -306,6 +311,21 @@ function shortAnswerSubset(answer, target) {
     if (!chars.has(char)) return false
   }
   return true
+}
+
+// A short Chinese answer that shares a meaningful character with the gloss is
+// very likely another wording of the same meaning ("雇佣" for "雇用", "隐藏" for
+// "潜伏；潜藏"), not a different meaning. Grading it half-known lets the plugin
+// learn the wording instead of scoring a forgotten word.
+function sharesMeaningChar(answer, target) {
+  if (answer.length < 2 || answer.length > 6) return false
+  if (!/[\u4e00-\u9fff]/u.test(answer) || !/[\u4e00-\u9fff]/u.test(target)) return false
+  const chars = new Set([...target].filter((char) => !SHORT_ANSWER_IGNORE.has(char)))
+  for (const char of answer) {
+    if (SHORT_ANSWER_IGNORE.has(char)) continue
+    if (chars.has(char)) return true
+  }
+  return false
 }
 
 function splitWords(raw) {
@@ -1736,7 +1756,7 @@ export function apply(ctx, config) {
       for (const token of meaningTokens(meaning)) {
         if (token === answer || answer.includes(token) || token.includes(answer)) return 'full'
       }
-      if (shortAnswerSubset(answer, target)) partial = true
+      if (shortAnswerSubset(answer, target) || sharesMeaningChar(answer, target)) partial = true
     }
     return partial ? 'partial' : 'none'
   }
@@ -1744,6 +1764,10 @@ export function apply(ctx, config) {
   // Three outcomes: correct / fuzzy (recognised, not solid) / wrong. The model
   // proposes one; the plugin may only downgrade it, never upgrade an explicit
   // ❌ into a ✅. `fuzzyFactor` puts a gradient inside the fuzzy grade.
+  // When the model says ✅ but the plugin's gloss comparison disagrees, the
+  // default `vetoMode: 'fuzzy'` records HALF-KNOWN and learns the user's wording
+  // — a synonym ("雇佣" for "雇用") is not a mistake. `vetoMode: 'wrong'` keeps
+  // the old strict veto.
   function gradeAnswer(key, modelVerdict, meaning, sessionId) {
     const word = state.words[key]
     if (!word) return false
@@ -1757,17 +1781,26 @@ export function apply(ctx, config) {
       } else {
         const quality = cfg.verifyAnswers ? answerQuality(answerText, word) : 'full'
         if (quality === 'none') {
-          verdict = 'wrong'
           const conflict = {
             word: key,
             at: Date.now(),
             answer: answerText.slice(0, 80),
             expected: [word.meaning, ...(word.meanings || [])].filter(Boolean).join(' / ').slice(0, 80),
+            mode: cfg.vetoMode,
           }
           state.lastConflict = conflict
           // Keep a short audit trail: a verdict that keeps overriding the model
           // is visible in the panel instead of hiding in one field.
           state.conflicts = [...(Array.isArray(state.conflicts) ? state.conflicts : []), conflict].slice(-20)
+          if (cfg.vetoMode === 'wrong') {
+            verdict = 'wrong'
+          } else {
+            verdict = 'fuzzy'
+            fuzzyFactor = 0.35
+            // The model judged it right, so keep this wording as an accepted
+            // alternative: the next answer with the same phrasing is "known".
+            extraMeaning = answerText.slice(0, 60)
+          }
         } else if (quality === 'partial') {
           // Only part of the gloss: half-known, and remember the user's own
           // wording so the same phrasing is not punished twice.

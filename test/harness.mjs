@@ -572,7 +572,7 @@ assert.equal(qqIdleEnv.qqPushes.length, 2, 'QQ gets one message explaining why r
 assert.match(qqIdleEnv.qqPushes[1], /复习完/u)
 console.log('PASS QQ idle: an automatic stop pushes one explanation to QQ instead of going silent')
 
-// ── 14. Plugin veto: ✅ with a different meaning is scheduled as wrong ────
+// ── 14. Conflict policy: an unverified ✅ is half-known and its wording learnt ──
 const vetoDir = join(root, 'veto')
 const vetoEnv = freshEnv(vetoDir)
 await vetoEnv.tools.get('vocab_import').execute({ words: 'abandon' }, { agent: vetoEnv.agent })
@@ -592,13 +592,102 @@ fireUser(vetoEnv2, '得到')
 fire(vetoEnv2, answerText('✅ abandon = 放弃'))
 await settle()
 const vetoAfter = loadLedger(vetoDir)
-assert.equal(vetoAfter.words.abandon.errors, 1, 'a conflicting answer is wrong even when the model said ✅')
+assert.equal(vetoAfter.words.abandon.errors, 0, 'a conflicting wording is no longer scored as a mistake')
+assert.equal(vetoAfter.words.abandon.fuzzy, 1, 'it is recorded as half-known instead')
 assert.equal(vetoAfter.words.abandon.correct, 1, 'the earlier correct answer is untouched')
-assert.equal(vetoAfter.words.abandon.stage, 0, 'a veto resets the ladder like a real mistake')
 assert.ok(vetoAfter.lastConflict && vetoAfter.lastConflict.word === 'abandon')
 assert.match(vetoAfter.lastConflict.answer, /得到/u)
 assert.match(vetoAfter.lastConflict.expected, /放弃/u)
-console.log('PASS veto: model ✅ with a different meaning is recorded as wrong and reported as lastConflict')
+assert.equal(vetoAfter.lastConflict.mode, 'fuzzy')
+assert.ok((vetoAfter.words.abandon.meanings || []).includes('得到'), 'the model-approved wording is learnt')
+// The same wording is accepted on the next pass, so it cannot repeat forever.
+vetoAfter.words.abandon.dueAt = Date.now() - 1_000
+vetoAfter.words.abandon.lastResultAt = Date.now() - 5_000
+writeFileSync(join(vetoDir, 'ledger.json'), JSON.stringify(vetoAfter))
+const vetoEnv3 = freshEnv(vetoDir)
+assert.equal((await post(vetoEnv3, 'start')).ok, true)
+fireUser(vetoEnv3, '得到')
+fire(vetoEnv3, answerText('✅ abandon = 放弃'))
+await settle()
+const vetoLearned = loadLedger(vetoDir)
+assert.equal(vetoLearned.words.abandon.correct, 2, 'the learnt wording counts as correct next time')
+assert.equal(vetoLearned.words.abandon.errors, 0)
+console.log('PASS conflict policy: an unverified ✅ is half-known, learned, and accepted next time')
+
+// ── 14b. vetoMode:'wrong' keeps the old strict veto ──────────────────────
+const strictDir = join(root, 'veto-strict')
+const strictEnv = freshEnv(strictDir, { vetoMode: 'wrong' })
+await strictEnv.tools.get('vocab_import').execute({ words: 'abandon' }, { agent: strictEnv.agent })
+fireUser(strictEnv, '放弃')
+fire(strictEnv, answerText('✅ abandon = 放弃'))
+await settle()
+const strictLedger = loadLedger(strictDir)
+strictLedger.words.abandon.dueAt = Date.now() - 1_000
+strictLedger.words.abandon.lastResultAt = Date.now() - 5_000
+writeFileSync(join(strictDir, 'ledger.json'), JSON.stringify(strictLedger))
+const strictEnv2 = freshEnv(strictDir, { vetoMode: 'wrong' })
+assert.equal((await post(strictEnv2, 'start')).ok, true)
+fireUser(strictEnv2, '得到')
+fire(strictEnv2, answerText('✅ abandon = 放弃'))
+await settle()
+const strictAfter = loadLedger(strictDir)
+assert.equal(strictAfter.words.abandon.errors, 1, 'vetoMode:wrong still scores the conflict as a mistake')
+assert.equal(strictAfter.words.abandon.stage, 0)
+console.log("PASS conflict policy: vetoMode:'wrong' restores the strict veto")
+
+// ── 14c. Real-world synonyms (雇用/雇佣, 潜伏/隐藏) are half-known, not wrong ──
+const synonymDir = join(root, 'synonym')
+const synonymEnv = freshEnv(synonymDir)
+await synonymEnv.tools.get('vocab_import').execute({ words: 'employ, lurk' }, { agent: synonymEnv.agent })
+fireUser(synonymEnv, '雇用')
+fire(synonymEnv, answerText('✅ employ = 雇用；使用'))
+await settle()
+fireUser(synonymEnv, '潜伏')
+fire(synonymEnv, answerText('✅ lurk = 潜伏；潜藏'))
+await settle()
+const synonymLedger = loadLedger(synonymDir)
+// Re-arm both words, then answer with the words the user actually typed.
+for (const key of ['employ', 'lurk']) {
+  synonymLedger.words[key].dueAt = Date.now() - 1_000
+  synonymLedger.words[key].lastResultAt = Date.now() - 5_000
+}
+writeFileSync(join(synonymDir, 'ledger.json'), JSON.stringify(synonymLedger))
+const synonymEnv2 = freshEnv(synonymDir)
+assert.equal((await post(synonymEnv2, 'start')).ok, true)
+fireUser(synonymEnv2, '雇佣')
+fire(synonymEnv2, answerText('✅ employ = 雇用；使用'))
+await settle()
+fireUser(synonymEnv2, '隐藏')
+fire(synonymEnv2, answerText('✅ lurk = 潜伏；潜藏'))
+await settle()
+const synonymAfter = loadLedger(synonymDir)
+for (const key of ['employ', 'lurk']) {
+  assert.equal(synonymAfter.words[key].errors, 0, `${key}: a synonym wording is not an error`)
+  assert.equal(synonymAfter.words[key].fuzzy, 1, `${key}: the model-approved wording is half-known`)
+  assert.equal(synonymAfter.words[key].tier, 'fuzzy')
+}
+assert.ok(synonymAfter.words.employ.meanings.includes('雇佣'), 'the employer wording is learnt')
+assert.ok(synonymAfter.words.lurk.meanings.includes('隐藏'), 'the lurk wording is learnt')
+// Next time the same wording is "known" and the word climbs the correct track.
+for (const key of ['employ', 'lurk']) {
+  synonymAfter.words[key].dueAt = Date.now() - 1_000
+  synonymAfter.words[key].lastResultAt = Date.now() - 5_000
+}
+writeFileSync(join(synonymDir, 'ledger.json'), JSON.stringify(synonymAfter))
+const synonymEnv3 = freshEnv(synonymDir)
+assert.equal((await post(synonymEnv3, 'start')).ok, true)
+fireUser(synonymEnv3, '雇佣')
+fire(synonymEnv3, answerText('✅ employ = 雇用；使用'))
+await settle()
+fireUser(synonymEnv3, '隐藏')
+fire(synonymEnv3, answerText('✅ lurk = 潜伏；潜藏'))
+await settle()
+const synonymKnown = loadLedger(synonymDir)
+for (const key of ['employ', 'lurk']) {
+  assert.equal(synonymKnown.words[key].correct, 2, `${key}: the learnt wording counts as correct`)
+  assert.equal(synonymKnown.words[key].errors, 0)
+}
+console.log('PASS synonyms: 雇佣/隐藏 are half-known then accepted, never scored as mistakes')
 
 // ── 15. Fuzzy tier: hedging downgrades ✅, half interval, stage kept ──────
 const fuzzyDir = join(root, 'fuzzy')

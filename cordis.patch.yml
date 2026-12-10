@@ -79,6 +79,10 @@
         wrongInject: 2
         retryDelayMinutes: 5
         verifyAnswers: true
+        # fuzzy = a model-approved wording that the gloss check cannot match is
+        # recorded half-known and learnt (synonyms like 雇用/雇佣 are not errors);
+        # wrong = old strict veto.
+        vetoMode: fuzzy
         articleMaxWords: 20
         includeHighFreq: true
         examLevel: cet4
