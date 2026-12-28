@@ -25,11 +25,18 @@ function messageText(message) {
     .join('\n')
 }
 
-/** The model must not add a Q line while the plugin pushes questions itself. */
-function stripQuestionLines(text) {
+const GRADE_LINE = /^\s*(?:✅|✔️?|☑️?|🤔|❔|❓|⁉️?|❌|✖️?|✗)\s*\S.*=.*$/u
+
+/**
+ * The model must not add a Q line while the plugin pushes questions itself.
+ * When the plugin has already sent the final grade (and explanation) itself, the
+ * model's grade line is dropped too so the user gets exactly one result.
+ */
+function stripQuestionLines(text, stripGrades = false) {
   return String(text || '')
     .split(/\r?\n/)
     .filter((line) => !/^\s*(?:Q|例)\s*[:：]/iu.test(line))
+    .filter((line) => !(stripGrades && GRADE_LINE.test(line)))
     .join('\n')
     .trim()
 }
@@ -174,7 +181,8 @@ export function createQqBridge(options) {
           return
         }
         if (event.type === 'turn/end') {
-          finish(stripQuestionLines(answer))
+          const gradesHandled = typeof options.takeGradeHandled === 'function' ? options.takeGradeHandled() === true : false
+          finish(stripQuestionLines(answer, gradesHandled))
         }
       })
       Promise.resolve()

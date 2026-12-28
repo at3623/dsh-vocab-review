@@ -574,6 +574,10 @@ export function apply(ctx, config) {
   let continueToken = 0
   // Built-in QQ bot runtime ({ client, bridge }) when enabled in the panel.
   let qqBuiltin = null
+  // Set immediately before the plugin sends a final grade to QQ. The built-in
+  // bridge consumes this flag and drops the model's grade line, so the user gets
+  // exactly one authoritative result (and a wrong answer gets its example).
+  let qqGradeSentAt = 0
   // Set when the current prompt came from a QQ image: the import tools then only
   // store words instead of starting the review loop. Cleared by the next import.
   let qqImageImportUntil = 0
@@ -1104,6 +1108,27 @@ export function apply(ctx, config) {
     })
   }
 
+  /**
+   * Send the final grade for a recorded answer through the plugin's own QQ
+   * send path. This keeps the user-visible result consistent with what the
+   * plugin actually recorded (including vetoes/spelling checks), and a wrong
+   * answer always comes with its meaning and example instead of disappearing
+   * when the model's reply is not relayed. Only the built-in bot is handled
+   * here; the bridge relays model text as before.
+   */
+  function sendQqGrade(word, verdict, mode) {
+    if (!qqBuiltinConnected() || !qqMode() || !state.qqTarget || !word) return false
+    const mark = verdict === 'correct' ? '✅' : verdict === 'fuzzy' ? '🤔' : '❌'
+    const lines = [`${mark} ${word.word} = ${word.meaning || '—'}`]
+    if (verdict !== 'correct') {
+      for (const example of wordExamples(word).slice(0, 2)) lines.push(`例: ${example}`)
+      if (mode === 'spelling' && verdict === 'wrong') lines.push(`正确拼写：${word.word}`)
+    }
+    qqPushText(lines.join('\n'))
+    qqGradeSentAt = Date.now()
+    return true
+  }
+
   // ── Built-in QQ bot lifecycle ───────────────────────────────────────────
   function qqBuiltinConnected() {
     return Boolean(qqBuiltin && qqBuiltin.client && qqBuiltin.client.state === 'connected')
@@ -1277,6 +1302,11 @@ export function apply(ctx, config) {
         qqImageImportUntil = Date.now() + 180_000
       },
       send: sendToQqChat,
+      takeGradeHandled: () => {
+        const handled = qqGradeSentAt > 0 && Date.now() - qqGradeSentAt < 15_000
+        qqGradeSentAt = 0
+        return handled
+      },
     })
     client.onMessage = (message) => {
       state.qqTarget = {
@@ -2203,6 +2233,9 @@ export function apply(ctx, config) {
     }
     const recorded = recordAnswer(key, verdict, meaning, sessionId, { fuzzyFactor, extraMeaning, mode })
     if (recorded) {
+      // Built-in QQ: the plugin, not the model relay, is the single source of
+      // the user-visible grade. Wrong/fuzzy answers also carry their example.
+      sendQqGrade(word, verdict, mode)
       // One answer authorises exactly one grade. A late duplicate line for a
       // re-asked word (even in the same millisecond) can no longer reuse it.
       if (lastUserMessage.text) lastUserMessage = { ...lastUserMessage, consumed: true }
@@ -2652,7 +2685,7 @@ export function apply(ctx, config) {
     '[Vocabulary review is ACTIVE — QQ channel]',
     'The plugin sends every `Q: {word}` line to QQ directly. Follow this strictly:',
     '1. Never print a `Q:` or `例:` line on your own — except when a tool result explicitly gives the exact question lines to print. In that case reply with those lines only. The plugin normally pushes questions itself.',
-    '2. A user message that starts with `[QQ]` is the user answering the pending word — the injected PENDING/QUEUE-first word. Judge it and reply with exactly one line, choosing exactly one of three gradings: `✅ {word} = {meaning}` (correct), `🤔 {word} = {meaning}` (right, but the user hedged/asked back/only gave part of the meaning), `❌ {word} = {meaning}` (wrong, "不知道", or no answer). In spelling mode (MODE: spelling) the question showed only the Chinese meaning and the reply should be the English word: use ✅ only if the spelling is exact, otherwise ❌. Keep the meaning short (Chinese is fine). The QQ bot relays this line to the user — add nothing else.',
+    '2. A user message that starts with `[QQ]` is the user answering the pending word — the injected PENDING/QUEUE-first word. Judge it and reply with exactly one line, choosing exactly one of three gradings: `✅ {word} = {meaning}` (correct), `🤔 {word} = {meaning}` (right, but the user hedged/asked back/only gave part of the meaning), `❌ {word} = {meaning}` (wrong, "不知道", or no answer). In spelling mode (MODE: spelling) the question showed only the Chinese meaning and the reply should be the English word: use ✅ only if the spelling is exact, otherwise ❌. Keep the meaning short (Chinese is fine). The plugin records this line and sends the user-facing grade (and, for a wrong/half-known answer, its example) to QQ itself — still output exactly the one grade line and nothing else.',
     '2a. In meaning mode the plugin re-checks every ✅ against the meaning it stored; in spelling mode it compares the typed English with the expected spelling itself and overrides your grade. Grade strictly, do not be encouraging.',
     '3. If that message is clearly not an answer (e.g. 开始/继续/停止/统计 or a pasted word list), use the matching tool instead: vocab_start, vocab_stop, vocab_stats, vocab_import.',
     '4. The plugin records answers and schedules the next question; never calculate due words, quota, or timing yourself. The next `Q:` line arrives from the plugin.',

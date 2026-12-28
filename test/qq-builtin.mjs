@@ -10,7 +10,7 @@
  * Run: node test/qq-builtin.mjs
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -178,7 +178,7 @@ function makeCtx(sessionId) {
     timer: { interval: () => () => {}, timeout: () => () => {} },
     qqStatePath: join(root, 'no-bot-state.json'),
   }
-  return { ctx, tools, routes, prompts, handlers, emit }
+  return { ctx, tools, routes, prompts, handlers, emit, replies }
 }
 
 function callRoute(routes, method, path, body) {
@@ -374,6 +374,27 @@ await wait(1_800)
 assert.ok(sentMessages.length > beforeAnswer, 'the next question is pushed to QQ after the turn')
 console.log('PASS builtin QQ: QQ answer is graded through the session and the next question is pushed')
 
+// ── 6a. Wrong answer: plugin sends the result + example itself ────────────
+const wrongState = await stateOf(env.routes)
+const wrongWord = wrongState.pendingWord
+assert.ok(wrongWord, 'the next word is pending before the wrong answer')
+const wrongExample = `Please remember ${wrongWord} in this example.`
+await env.tools.get('vocab_examples').execute(
+  { examples: { [wrongWord]: wrongExample } },
+  { agent: { session: { id: 'session-test' } } },
+)
+env.replies.unshift(`❌ ${wrongWord} = 测试释义`)
+const beforeWrong = sentMessages.length
+ws.dispatch('C2C_MESSAGE_CREATE', { id: 'msg-wrong', content: '不会', author: { user_openid: 'OPENID_1' } })
+await wait(100)
+const wrongReplies = sentMessages.slice(beforeWrong).filter((message) => message.body.content.startsWith(`❌ ${wrongWord} =`))
+assert.equal(wrongReplies.length, 1, 'the plugin sends exactly one wrong result; the model grade relay is dropped')
+assert.ok(wrongReplies[0].body.content.includes('测试释义'), 'the plugin result carries the meaning')
+assert.ok(wrongReplies[0].body.content.includes(`例: ${wrongExample}`), 'the plugin result carries the example')
+const wrongLedger = JSON.parse(readFileSync(join(dataDir, 'ledger.json'), 'utf8'))
+assert.equal(wrongLedger.words[wrongWord].errors, 1, 'the wrong answer is still recorded')
+console.log('PASS builtin QQ: 不会 gets a plugin-sent ❌ explanation with meaning and example')
+
 // ── 6b. Slash commands from the panel ────────────────────────────────────
 ws.dispatch('C2C_MESSAGE_CREATE', { id: 'msg-5', content: '/stop', author: { user_openid: 'OPENID_1' } })
 await wait(40)
@@ -441,6 +462,44 @@ const fifth = sentMessages.filter((message) => message.url.includes('OPENID_SEQ'
 assert.equal(fifth.msg_id, undefined, 'after the 4-reply budget it falls back to an active push')
 assert.equal(fifth.msg_seq, 1)
 console.log('PASS builtin QQ: msg_seq increments per inbound msg_id and falls back to a push after 4 replies')
+
+// ── 8a. QQ message send: one transient retry, and per-chat ordering ───────
+let failOnce = true
+const flakyFetch = async (url, init = {}) => {
+  if (failOnce && String(init.method || '').toUpperCase() === 'POST' && /\/messages$/u.test(String(url).split('?')[0])) {
+    failOnce = false
+    throw new Error('fetch failed')
+  }
+  return fakeFetch(url, init)
+}
+const retryClient = new QqClient({
+  appId: 'a',
+  appSecret: 'b',
+  apiBase: 'https://api.test',
+  fetchImpl: flakyFetch,
+  WebSocketImpl: FakeWs,
+})
+await retryClient.sendText({ scope: 'c2c', id: 'OPENID_RETRY', msgId: 'msg-retry', msgSeq: 0 }, 'retry-me')
+assert.equal(
+  sentMessages.filter((message) => message.url.includes('OPENID_RETRY') && message.body.content === 'retry-me').length,
+  1,
+  'a transient message-send failure is retried once and delivered',
+)
+const orderClient = new QqClient({
+  appId: 'a',
+  appSecret: 'b',
+  apiBase: 'https://api.test',
+  fetchImpl: fakeFetch,
+  WebSocketImpl: FakeWs,
+})
+const orderTarget = { scope: 'c2c', id: 'OPENID_ORDER', msgId: 'msg-order', msgSeq: 0 }
+const firstSend = orderClient.sendText(orderTarget, 'first')
+const secondSend = orderClient.sendText({ ...orderTarget, msgSeq: 0 }, 'second')
+await Promise.all([firstSend, secondSend])
+const orderedBodies = sentMessages.filter((message) => message.url.includes('OPENID_ORDER')).map((message) => message.body)
+assert.deepEqual(orderedBodies.map((body) => body.content), ['first', 'second'], 'concurrent sends keep their call order')
+assert.deepEqual(orderedBodies.map((body) => body.msg_seq), [1, 2], 'serialised replies keep the msg_seq sequence')
+console.log('PASS builtin QQ: transient send failures retry, and concurrent sends stay ordered')
 
 // ── 9. QQ rate limit: park with a retry time instead of hammering /gateway ─
 gatewayRateLimitUntil = Date.now() + 60_000

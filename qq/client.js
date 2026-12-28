@@ -148,6 +148,10 @@ export class QqClient {
     // for one inbound message needs the next sequence number. A Map survives the
     // callers that copy the target object around.
     this.msgSeqByMessage = new Map()
+    // One outbound queue per chat. The bridge reply and the plugin's next
+    // question can be triggered by the same turn; serialising them preserves
+    // order, and a slow/rate-limited grade cannot be overtaken by its question.
+    this.sendQueues = new Map()
   }
 
   status() {
@@ -546,7 +550,22 @@ export class QqClient {
    * the next msg_seq (QQ dedupes repeats with 40054005), and after the
    * platform's 4-reply budget the client falls back to an active push.
    */
-  async sendText(target, text) {
+  sendText(target, text) {
+    const scope = target && target.scope === 'group' ? 'group' : 'c2c'
+    const id = target && typeof target.id === 'string' ? target.id : ''
+    if (!id) return this.sendTextNow(target, text)
+    const key = `${scope}:${id}`
+    const previous = this.sendQueues.get(key) || Promise.resolve()
+    const run = previous.catch(() => {}).then(() => this.sendTextNow(target, text))
+    const tracked = run.catch(() => {})
+    this.sendQueues.set(key, tracked)
+    void tracked.finally(() => {
+      if (this.sendQueues.get(key) === tracked) this.sendQueues.delete(key)
+    })
+    return run
+  }
+
+  async sendTextNow(target, text) {
     const body = String(text == null ? '' : text).trim()
     if (!body) return { ok: true, parts: 0 }
     const scope = target && target.scope === 'group' ? 'group' : 'c2c'
@@ -569,7 +588,28 @@ export class QqClient {
       }
       const payload = { content: chunk, msg_type: 0, msg_seq: passive ? seq : 1 }
       if (passive) payload.msg_id = msgId
-      await this.api('POST', route, payload)
+      let attempt = 0
+      for (;;) {
+        try {
+          await this.api('POST', route, payload)
+          break
+        } catch (error) {
+          // 40054005 = this (msg_id, msg_seq) was already accepted. That can
+          // happen when the first POST succeeded but its response was lost.
+          if (Number(error && error.code) === 40054005) break
+          const status = Number(error && error.status) || 0
+          const message = String(error && error.message ? error.message : error)
+          const transient = Boolean(
+            error && (error.rateLimited || status >= 500 || /fetch failed|network|timeout|socket|aborted|econn|etimedout/iu.test(message)),
+          )
+          if (!transient || attempt >= 2) throw error
+          attempt += 1
+          const wait = error.rateLimited
+            ? Math.min(15_000, Math.max(2_000, Number(error.retryAfterMs) || 0))
+            : 800 * 2 ** (attempt - 1)
+          await new Promise((resolve) => setTimeout(resolve, wait))
+        }
+      }
       if (target) target.msgSeq = passive ? seq : 0
     }
     if (this.msgSeqByMessage.size > 200) {
