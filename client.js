@@ -70,6 +70,12 @@ window.__ModuleLoader__.load({
       phaseLow: 'low',
       freqUntagged: 'New words without an exam-frequency tag:',
       freqUntaggedHint: 'ask me in chat to “tag the new words by exam frequency”.',
+      examplesLabel: 'Examples',
+      examplesMissing: 'Words without an example:',
+      examplesMissingHint: 'ask me in chat to “fill in the missing example sentences”.',
+      spellingLabel: 'spelling',
+      spellingStage: 'spelling-ready',
+      examplePrefix: 'e.g.',
       weeklyTitle: 'Weekly review',
       weeklyNone: 'No weekly review yet — generate one after a few days of study.',
       weeklyPending: 'Generating the weekly review…',
@@ -205,6 +211,12 @@ window.__ModuleLoader__.load({
       phaseLow: '低',
       freqUntagged: '还有新词没有考试频率标签：',
       freqUntaggedHint: '在对话里说「给新词标一下考试频率」即可让模型标一遍。',
+      examplesLabel: '例句',
+      examplesMissing: '缺例句的词：',
+      examplesMissingHint: '在对话里说「补例句」即可让模型补写。',
+      spellingLabel: '拼写',
+      spellingStage: '可拼写',
+      examplePrefix: '例',
       weeklyTitle: '本周复盘',
       weeklyNone: '还没有周报：学几天后点「生成本周复盘」。',
       weeklyPending: '正在生成本周复盘…',
@@ -488,11 +500,12 @@ window.__ModuleLoader__.load({
 .vr-queue { font-size: 12px; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
 .vr-weak-tools { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .vr-weak-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; max-height: 260px; overflow: auto; }
-.vr-weak-row { display: flex; align-items: baseline; gap: 8px; font-size: 13px; }
+.vr-weak-row { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; font-size: 13px; }
 .vr-weak-word { font-weight: 600; flex: none; }
 .vr-weak-meaning { color: var(--dsw-alias-label-secondary); flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .vr-weak-meta { color: var(--dsw-alias-label-secondary); font-size: 12px; flex: none; font-variant-numeric: tabular-nums; }
 .vr-weak-actions { display: flex; gap: 4px; flex: none; }
+.vr-weak-example { flex-basis: 100%; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
 .vr-mini { appearance: none; border: 1px solid var(--dsw-alias-border-l2); background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 11px; border-radius: 5px; padding: 1px 6px; cursor: pointer; }
 .vr-mini:hover:not(:disabled) { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-2); }
 .vr-mini:disabled { opacity: 0.5; cursor: default; }
@@ -983,7 +996,12 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { className: 'vr-counters' },
-            `${t('today')}: ${t('newLabel')} ${counters.new} · ${t('reviewLabel')} ${counters.review} · ${counters.total} ${t('questions')} · ${Math.round(counters.minutes)} ${t('minutes')}`,
+            `${t('today')}: ${t('newLabel')} ${counters.new} · ${t('reviewLabel')} ${counters.review} · ${t('spellingLabel')} ${counters.spelling || 0} · ${counters.total} ${t('questions')} · ${Math.round(counters.minutes)} ${t('minutes')}`,
+          ),
+          h(
+            'div',
+            { className: 'vr-counters' },
+            `${t('examplesLabel')}: ${snapshot && snapshot.examplesCount ? snapshot.examplesCount : 0} · ${t('spellingStage')}: ${snapshot && snapshot.spellingReady ? snapshot.spellingReady : 0}`,
           ),
           h(
             'div',
@@ -1006,6 +1024,13 @@ window.__ModuleLoader__.load({
                 'div',
                 { className: 'vr-hint' },
                 `${t('freqUntagged')} ${phaseInfo.untaggedNew} — ${t('freqUntaggedHint')}`,
+              )
+            : null,
+          snapshot && snapshot.examplesMissing > 0
+            ? h(
+                'div',
+                { className: 'vr-hint' },
+                `${t('examplesMissing')} ${snapshot.examplesMissing} — ${t('examplesMissingHint')}`,
               )
             : null,
           weekly
@@ -1196,6 +1221,9 @@ window.__ModuleLoader__.load({
                               t('removeWord'),
                             ),
                           ),
+                          item.example
+                            ? h('span', { className: 'vr-weak-example' }, `${t('examplePrefix')}: ${item.example}`)
+                            : null,
                         ),
                       ),
                     ),

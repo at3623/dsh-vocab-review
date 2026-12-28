@@ -104,19 +104,24 @@ dsh plugin --profile <profile> add github:at3623/dsh-vocab-review
 
 答案由**插件**调度，模型只负责两件事：读图取词、批改你的一句话。
 
-- 每轮把压缩后的状态注入给模型（只两行，几乎不占上下文）：
+- 每轮把压缩后的状态注入给模型（队列 + 当前题型 + 要问的那一行，几乎不占上下文）：
 
   ```text
   QUEUE: abandon, benefit, cautious
   DUE: 3 due now · 1 wrong · 52 words
+  MODE: meaning
+  QUESTION_LINE:
+  Q: abandon
+  例: He decided to abandon the plan after the storm.
   ```
 
 - 模型严格按格式输出，不许加鼓励语、表格、总结：
-  - 提问：`Q: {word}`
+  - 提问：原样输出注入的 `QUESTION_LINE`：认义题是 `Q: {word}`（可跟 `例: ...` 例句行），拼写题是 `Q: [拼写] {中文释义}`
   - 批改：`✅ {word} = {meaning}`（会）、`🤔 {word} = {meaning}`（只记得一半）、`❌ {word} = {meaning}`（不会）
 - 插件监听对话事件，解析这一行 → 记录对错 → 更新 `dueAt` → 自动发 `继续复习` 让模型问下一个词。
 - 批改不是模型一个人说了算：模型给 ✅ 时，插件还会拿**上次存下的词义**和你实际打的字做比对（见下文「三档判定与二次校验」）。
 - **到期词、错误次数、每日限额、下次复习时间全部由插件计算**，模型完全不参与，所以不会算错、不会"自由发挥"。
+- **判分只认当前待答题、且必须有本题的新回答**：模型对非当前词、上一题或控制指令（开始/继续/停止）的判分一律忽略，避免迟到/重复的 `✅` 把同一个词推进两次。
 
 间隔阶梯（v2.4.0：✅ / 🤔 / ❌ 三条独立复习轨道，连续答对逐渐拉长间隔）：
 
@@ -141,6 +146,22 @@ dsh plugin --profile <profile> add github:at3623/dsh-vocab-review
 存疑  → 10 分钟后 → 存疑 → 4 小时后 → 答对 → 1 天后 → 答对 → 3 天后
 答对（第一次就答对）→ 1 天后 → 答对 → 3 天后 → 答对 → 7 天后 …
 ```
+
+### 例句与拼写阶段（v3.0.0）
+
+**录入时顺便带例句**
+
+- 模型调用 `vocab_import` / `vocab_import_article` 时会带 `examples`，形如 `{"abandon":"He decided to abandon the plan."}`：优先用图片/文章里该词所在的**原句**；看不到句子、或两个词共用同一句时，为那个词**另写一个新句子**。
+- 插件不是照单全收：一句例句**全词库唯一**，同一句不能同时给两个词；句子必须真的包含该词（支持常见词形变化，如 `abandoned`、`abandoning`）；每词最多 `maxExamplesPerWord`（默认 3）条。重复/不合适的句子会被拒绝，工具返回 `exampleNeeded`，模型会调用 `vocab_examples` 补写新句；你也可以在对话里说「**补例句**」。
+- 认义题会在 `Q: {word}` 下面显示 `例: ...`（存了几条就显示几条）。**拼写题不显示英文例句**，避免直接泄露拼写。
+- 面板显示例句总数、缺例句的词；薄弱词本里也会显示例句。CSV / JSON / Anki 导出都带例句（Anki 把例句放在释义后面）。
+
+**单词熟练后：中文 → 英文拼写**
+
+- 默认**连续答对 3 次**（`spellingAfterCorrect`，设为 0 关闭）且该词在正确轨道上，下一次复习就会从认义切换为拼写：题目只有 `Q: [拼写] 放弃`，你回英文。
+- 判分以插件为准：忽略大小写、首尾引号/句号/空格后**精确匹配**；模型说 ✅ 但拼错，插件改判 ❌；模型说错但拼对，插件算对。**没有本题的新回答时，模型单独的 ✅ 不会推进拼写题**。
+- 拼错按 ❌ 处理：进错词池，回到认义复习；之后重新连续答对 3 次，才会再次进入拼写阶段。答对/答错都会同步走原来的三轨间隔，拼写不会另开一套复习计划。
+- 例句功能只在认义题展示；拼写阶段是为了检验“能写出来”，而不是给提示。
 
 ### 每天的顺序：新词 → 错词复习 → 到期复习（v2.7.0）
 
@@ -335,6 +356,7 @@ ADVICE: <下周的具体建议>
 | --- | --- |
 | `vocab_import` | 导入划线单词（或文字词表），**同时可带 `extra` 里的考试高频词**；开始一轮复习，遵守限额 |
 | `vocab_import_article` | 从无划线文章图片/文字里挑**考试高频词**入库：拒收 `:out` 超纲词、过滤基础词、按 `articleMaxWords` 限流、不自动开始 |
+| `vocab_examples` | 例句工具：不带参数列出缺例句的词；带 `examples` 给这些词（或任意词）补写/追加**新的**例句，重复句会被拒绝并要求重写 |
 | `vocab_start` | 从保存的队列开始/继续（不重建已有队列） |
 | `vocab_stop` | 停止循环；保留词表与队列，不产生对话消息 |
 | `vocab_stats` | 到期/错词/队列/循环状态/计数的压缩摘要 |
@@ -422,6 +444,8 @@ QQ 开放平台的接口有频率限制，请求太快会返回 `HTTP 400 {"code
 | `wrongPassPerDay` | `true` | 每天把错词池过一遍（false = 只按到期时间问错词） |
 | `newWordOrder` | `frequency` | 每天新词的顺序：`frequency` = 高频优先，`import` = 按导入顺序 |
 | `maxRepsPerDay` | `3` | 同一个词一天最多问几次，超过顺延到次日早上（0 = 不限） |
+| `spellingAfterCorrect` | `3` | 连续答对多少次后进入中译英拼写（0 = 关闭；拼错会退回认义复习） |
+| `maxExamplesPerWord` | `3` | 每个词最多保留几条不重复的例句（1–10） |
 | `wrongInject` | `2` | （已由三轨排序取代，保留兼容；批次现在按 错→存疑→对 排序） |
 | `retryDelayMinutes` | `5` | 答错后多久重问 |
 | `verifyAnswers` | `true` | 插件用已存词义二次校验模型的 ✅ |
@@ -469,7 +493,7 @@ npm test          # 4 个离线 harness
 npm run check     # 语法检查
 ```
 
-- `test/harness.mjs` —— 53 项：导入、✅/❌/🤔 记账、压缩注入、停止/继续、每日限额、面板改限额、每日提醒、跨天清零、重启持久化、QQ 通道、**自动续轮**、QQ 自动停下时推一条说明、**插件否决模型 ✅**、**模糊半档**、**🤔 后正常 ✅ 升档**、**薄弱词本 + 已掌握/重问/删除 + CSV 导出**、**ledger 版本守卫**、**「不知道」一律算错**、**短中文近义半会并记入词义池**、**文章导入（过滤基础词 + 拒收 `:out` 超纲词 + 限流 + 不自动开始）**、**文章导入边界（全是基础词 / 已有词）**、**考试范围（单次指定考试、`:out` 拒收、`examLevel` 默认值）**、**难度因子 ease**、**CSV/JSON/Anki 三种导出**、**每日历史**、**诊断字段与上次导入**、**1500 词性能**、**划线图附带 `extra` 高频词（过滤 + 限量 + 来源标记）**、**`includeHighFreq:false` 只收划线词**、**HTTP 路由的 connection 信任检查**、**阶梯曲线（首次答对直接 1 天 → 3 天 → 7 天+；答错 5 分钟；重学先 10 分钟）**、**不会提前问到期的词**、**`<system-reminder>` 不再误否决 ✅**、**重置进度（需确认、保留词义）**、**每日次数上限 maxRepsPerDay**、**复习积压时每批仍给新词留位**、**三档独立轨道（❌ 5 分钟 / 🤔 10 分钟→4 小时 / ✅ 1 天→3 天）**、**复习不设每日额度、新词额度独立**、**QQ 到期自动推送提问（冷却 + 开关）**、**每周复盘（digest → LEVEL/FOCUS/IMPORTANT/ADVICE、priority/important 标记、IMPORTANT 间隔 ×0.6、优先新词先问、每周只自动生成一次）**、**错词专项（只问错词池、忽略 dueAt、不占新词额度、一遍只问一次、错词池清空后结束）**、**每日阶段顺序（新词额度用完后才问错词/复习，阶段不混排，错词入池当天复习，新词额度耗尽后按 new 限额停下）**、**同义说法处理（雇用/雇佣、潜伏/隐藏 记为存疑并学习，下一次算对；`vetoMode: wrong` 恢复严格判错）**、**新词按考试频率排序（`:high` 提示词优先、`newWordOrder: import` 可关、模型 `vocab_tag_frequency` 批量给旧新词打标签）**。
+- `test/harness.mjs` —— **60 项**：导入、✅/❌/🤔 记账、压缩注入、停止/继续、每日限额、面板改限额、每日提醒、跨天清零、重启持久化、QQ 通道、**自动续轮**、QQ 自动停下时推一条说明、**插件否决模型 ✅**、**模糊半档**、**🤔 后正常 ✅ 升档**、**薄弱词本 + 已掌握/重问/删除 + CSV 导出**、**ledger 版本守卫**、**「不知道」一律算错**、**短中文近义半会并记入词义池**、**文章导入（过滤基础词 + 拒收 `:out` 超纲词 + 限流 + 不自动开始）**、**文章导入边界（全是基础词 / 已有词）**、**考试范围（单次指定考试、`:out` 拒收、`examLevel` 默认值）**、**难度因子 ease**、**CSV/JSON/Anki 三种导出**、**每日历史**、**诊断字段与上次导入**、**1500 词性能**、**划线图附带 `extra` 高频词（过滤 + 限量 + 来源标记）**、**`includeHighFreq:false` 只收划线词**、**HTTP 路由的 connection 信任检查**、**阶梯曲线（首次答对直接 1 天 → 3 天 → 7 天+；答错 5 分钟；重学先 10 分钟）**、**不会提前问到期的词**、**`<system-reminder>` 不再误否决 ✅**、**重置进度（需确认、保留词义）**、**每日次数上限 maxRepsPerDay**、**复习积压时每批仍给新词留位**、**三档独立轨道（❌ 5 分钟 / 🤔 10 分钟→4 小时 / ✅ 1 天→3 天）**、**复习不设每日额度、新词额度独立**、**QQ 到期自动推送提问（冷却 + 开关）**、**每周复盘（digest → LEVEL/FOCUS/IMPORTANT/ADVICE、priority/important 标记、IMPORTANT 间隔 ×0.6、优先新词先问、每周只自动生成一次）**、**错词专项（只问错词池、忽略 dueAt、不占新词额度、一遍只问一次、错词池清空后结束）**、**每日阶段顺序（新词额度用完后才问错词/复习，阶段不混排，错词入池当天复习，新词额度耗尽后按新词限额停下）**、**同义说法处理（雇用/雇佣、潜伏/隐藏 记为存疑并学习，下一次算对；`vetoMode: wrong` 恢复严格判错）**、**新词按考试频率排序（`:high` 提示词优先、`newWordOrder: import` 可关、模型 `vocab_tag_frequency` 批量给旧新词打标签）**、**例句（原句入库、全库去重、缺句/重复句补写、每词多条、导出）**、**文章导入也带例句**、**拼写阶段（连续 3 次 ✅ 后中文→英文、精确拼写判分、模型误判被改判、拼错退回认义）**、**判分只认当前题与本题的新回答（迟到/重复/控制指令均忽略）**、**Stop→Start 复习词不重复计数**、**错词池每天一遍后顺延到次日（due 与 Start 一致）**、**周报 pending 跨重启保留、超时后等下周而不是每分钟重发**、**只重导已有词不触发额度拦截/不清队列**、**跨天首次导入先翻日再算额度**。
 - `test/qq-builtin.mjs` —— 内置 QQ 的离线联调（假网关 + 假 HTTP）：token→gateway→identify、心跳、入境文字→会话提示→回传、入境图片→图片块、命令「开始背单词」直接推题、答题批改后推下一题、`/start /stats /stop /reset /help` 命令面板、消息去重、断线/禁用状态、**限流后按冷却时间重试而不是猛刷 `/gateway`**、**token 与网关地址缓存复用**、**会话失效丢弃网关缓存**。
 - `test/sessions-stop.mjs` —— 对话列表/选择持久化/路由、强暂停、归档回落。
 - `test/client-load-check.mjs` —— 用 mock loader 跑一遍 Client 半边，确认侧栏与面板注册。
@@ -572,13 +596,20 @@ ADVICE: <one or two concrete sentences>
 
 The plugin — not the model — decides what the marks mean:
 
-- **FOCUS words get `priority`** for `priorityDays` (default 7): they are introduced before the other new words in a batch;
+- **FOCUS words get `priority`** for `priorityDays` (default 7): they are introduced before the other new words in a batch; only words actually offered as waiting-new candidates are accepted (learned or unknown words are dropped);
 - **IMPORTANT words get `important`** for `importantDays` (default 8): their next interval is multiplied by `importantIntervalFactor` (default 0.6), so they come back ~40% sooner, and they are ordered first inside their track;
 - only words that actually failed or were doubtful can be marked important; unknown words are dropped and both lists are capped (`weeklyFocusWords` 20 / `weeklyImportantWords` 10).
 
 The report is stored in `ledger.json` (last 8), shown in the panel's **Weekly review** card, and pushed to QQ when the channel is available.
 
-Triggers: automatically once every 7 days inside `weeklyFromHour`–`weeklyToHour` (default 9–21) while the loop is idle — the plugin prompts `每周复盘`, parses the reply and gives up after 15 minutes if nothing parseable arrives; manually with the panel's **Generate weekly review** button or `/weekly` in QQ; the model can also call `vocab_weekly_report` when the user asks for a level evaluation.
+Triggers: automatically once every 7 days inside `weeklyFromHour`–`weeklyToHour` (default 9–21) while the loop is idle — the plugin prompts `每周复盘`, parses the reply, and if nothing parseable arrives within 15 minutes it gives up and waits for next week (the pending request survives a restart; it does not retry every minute); manually with the panel's **Generate weekly review** button or `/weekly` in QQ; the model can also call `vocab_weekly_report` when the user asks for a level evaluation.
+
+## Example sentences and spelling stage (v3.0.0)
+
+- **Examples at import time.** `vocab_import` / `vocab_import_article` take `examples`, a JSON object mapping each word to one sentence containing it (typically the source sentence from the image/article). If no sentence is visible, or two words would share the same sentence, the model writes a fresh sentence for the later word. The plugin enforces this: a sentence is unique across the whole library, must actually contain the word (regular inflections are accepted), and each word keeps up to `maxExamplesPerWord` (default 3) sentences. Rejected/duplicate sentences are reported in `exampleNeeded`; `vocab_examples` (called with no arguments to list missing words, then with `examples`) attaches fresh ones, and the user can simply say 「补例句」.
+- Meaning questions show the stored sentences as `例: ...` lines under `Q: {word}`. Spelling questions never show the English sentence before the answer. The panel shows example coverage; the weak-word book, CSV, JSON and Anki exports include examples.
+- **Spelling stage.** After `spellingAfterCorrect` (default 3) consecutive correct answers a word in the correct track leaves Chinese-meaning recall and is asked in spelling mode: the question is only `Q: [拼写] {Chinese meaning}` and the user types the English word. The plugin compares the typed spelling itself (case, surrounding quotes and final punctuation are free); a model ✅ for a misspelling is overridden to ❌, a model ❌ for an exact spelling becomes ✅, and an unverified model grade with no fresh typed answer cannot advance a spelling question. A misspelling is a normal ❌ (wrong pool, back to meaning recall until it earns the spelling stage again). Set `spellingAfterCorrect: 0` to disable the stage.
+- **Grading guard.** Only the currently pending question can be graded, one grade per assistant message, and the answer must be a fresh user turn after that question was asked. Late/duplicate grades, grades for a non-pending word, and control phrases (开始/继续/停止) are ignored. `Stop → Start` resumes a pending review word without counting it twice.
 
 ## Daily phases (v2.7.0)
 

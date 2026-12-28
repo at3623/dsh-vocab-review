@@ -304,8 +304,10 @@ assert.ok(queueContext)
 const contextText = queueContext.text()
 assert.ok(contextText.startsWith('QUEUE: cautious'))
 assert.ok(contextText.includes('DUE: '))
-assert.ok(contextText.split('\n').length <= 3)
-console.log('PASS compact injection: QUEUE + one DUE line')
+assert.ok(contextText.split('\n').length <= 6)
+assert.match(contextText, /MODE: meaning/u)
+assert.match(contextText, /QUESTION_LINE:\nQ: cautious/u)
+console.log('PASS compact injection: QUEUE + DUE + MODE + QUESTION_LINE')
 
 // ── 4. Stop is loop-level: keeps queue, issues no next question, no fake msg ─
 const stopBefore = env.prompts.length
@@ -1302,8 +1304,14 @@ assert.equal(trackState.tiers.new, 0)
 const doubtful = trackLedger.words.beta
 doubtful.dueAt = Date.now() - 1_000
 doubtful.lastResultAt = Date.now() - 6_000
+trackLedger.pendingWord = null
+trackLedger.pendingCounted = false
+trackLedger.queue = []
+trackLedger.loop = 'stopped'
 writeFileSync(join(trackDir, 'ledger.json'), JSON.stringify(trackLedger))
-const trackEnv2 = freshEnv(trackDir)
+// Start a clean review with only the due word (wrongPassPerDay off so the
+// freshly-failed alpha is not pulled in first).
+const trackEnv2 = freshEnv(trackDir, { wrongPassPerDay: false })
 assert.equal((await post(trackEnv2, 'start')).ok, true)
 fireUser(trackEnv2, 'y')
 fire(trackEnv2, answerText('🤔 beta = m'))
@@ -1435,15 +1443,16 @@ await settle()
 const weeklyLedger = loadLedger(weeklyDir)
 assert.ok(weeklyLedger.weekly.report, 'the four lines are parsed into a stored report')
 assert.equal(weeklyLedger.weekly.report.level.includes('CET-4'), true)
-assert.deepEqual(weeklyLedger.weekly.report.focus, ['genuine', 'cautious'], 'focus words are kept in order')
+assert.deepEqual(weeklyLedger.weekly.report.focus, ['genuine'], 'focus accepts only waiting new words from the offered candidates')
 assert.deepEqual(weeklyLedger.weekly.report.important, ['abandon', 'benefit'], 'important words are kept in order')
 assert.equal(weeklyLedger.words.genuine.priority, true, 'focus new words get priority')
+assert.equal(Boolean(weeklyLedger.words.cautious.priority), false, 'a word that is already on the review track cannot be made a focus new word')
 assert.ok(weeklyLedger.words.genuine.priorityUntil > Date.now(), 'priority expires later')
 assert.equal(weeklyLedger.words.abandon.important, true, 'weak words can be marked important')
 assert.equal(Boolean(weeklyLedger.words.cautious.important), false, 'a clean word cannot be marked important')
 const weeklyState = await state(weeklyEnv)
 assert.equal(weeklyState.weekly.pending, false)
-assert.equal(weeklyState.weekly.priorityCount, 2)
+assert.equal(weeklyState.weekly.priorityCount, 1)
 assert.equal(weeklyState.weekly.importantCount, 2)
 assert.ok(weeklyState.weekly.lastAt > 0)
 assert.equal(weeklyState.weekly.due, false, 'a fresh report is not due again yet')
@@ -1687,6 +1696,394 @@ assert.equal(secondBatch.words.length, 2, 'the next batch skips the already tagg
 const batchLedger = loadLedger(batchDir)
 for (const word of firstBatch.words) assert.equal(batchLedger.words[word].freqTagged, true)
 console.log('PASS tagging batches: limit sizes the batch and tagged words leave the queue')
+
+// ── 54. Example sentences: source sentences, global uniqueness, fresh fill ──
+const exampleDir = join(root, 'examples')
+const exampleEnv = freshEnv(exampleDir, { queueSize: 5 })
+const exampleImport = await exampleEnv.tools.get('vocab_import').execute(
+  {
+    words: 'alpha, beta, gamma',
+    examples: {
+      alpha: 'The alpha wolf leads the pack.',
+      beta: 'The alpha wolf leads the pack.',
+      gamma: 'Gamma rays are invisible to the human eye.',
+    },
+  },
+  { agent: exampleEnv.agent },
+)
+assert.equal(exampleImport.exampleAdded, 2, 'two unique sentences were stored')
+assert.deepEqual(exampleImport.exampleNeeded, ['beta'], 'the duplicate sentence leaves beta without an example')
+assert.equal(exampleImport.exampleRejected[0].word, 'beta')
+assert.equal(exampleImport.exampleRejected[0].reason, 'duplicate')
+assert.match(exampleImport.message, /vocab_examples/u, 'the tool tells the model how to write a new sentence')
+let exampleLedger = loadLedger(exampleDir)
+assert.equal(exampleLedger.words.alpha.examples.length, 1)
+assert.equal(exampleLedger.words.alpha.examples[0].text, 'The alpha wolf leads the pack.')
+assert.equal(exampleLedger.words.beta.examples.length, 0, 'a duplicate is never attached to the second word')
+assert.equal(exampleLedger.words.gamma.examples.length, 1)
+const exampleState = await state(exampleEnv)
+assert.equal(exampleState.examplesCount, 2)
+assert.equal(exampleState.examplesMissing, 1)
+const exampleContext = exampleEnv.contexts.find((definition) => definition.name === 'vocab-review-queue').text()
+assert.match(exampleContext, /QUESTION_LINE:\nQ: alpha\n例: The alpha wolf leads the pack\./u)
+const exampleTool = exampleEnv.tools.get('vocab_examples')
+assert.ok(exampleTool, 'the example repair tool is registered')
+const gapResult = await exampleTool.execute({}, { agent: exampleEnv.agent })
+assert.deepEqual(gapResult.words, ['beta'])
+assert.match(gapResult.message, /beta/u)
+const duplicateFill = await exampleTool.execute(
+  { examples: { beta: 'The alpha wolf leads the pack.' } },
+  { agent: exampleEnv.agent },
+)
+assert.equal(duplicateFill.ok, false)
+assert.equal(duplicateFill.rejected[0].reason, 'duplicate')
+assert.match(duplicateFill.message, /already used for alpha/u)
+const missingWordFill = await exampleTool.execute(
+  { examples: { beta: 'This sentence does not mention the target at all.' } },
+  { agent: exampleEnv.agent },
+)
+assert.equal(missingWordFill.ok, false)
+assert.equal(missingWordFill.rejected[0].reason, 'missing-word')
+const fixedFill = await exampleTool.execute(
+  { examples: { beta: 'The beta version will be released tomorrow.' } },
+  { agent: exampleEnv.agent },
+)
+assert.equal(fixedFill.ok, true)
+exampleLedger = loadLedger(exampleDir)
+assert.equal(exampleLedger.words.beta.examples.length, 1)
+assert.equal((await state(exampleEnv)).examplesMissing, 0)
+// A word can collect several unique sentences, up to maxExamplesPerWord=3.
+for (const sentence of ['Alpha particles are positively charged.', 'The alpha test starts on Monday.']) {
+  const added = await exampleTool.execute({ examples: { alpha: sentence } }, { agent: exampleEnv.agent })
+  assert.equal(added.ok, true)
+}
+const overLimit = await exampleTool.execute(
+  { examples: { alpha: 'Alpha is the first letter of the Greek alphabet.' } },
+  { agent: exampleEnv.agent },
+)
+assert.equal(overLimit.ok, false)
+assert.equal(overLimit.rejected[0].reason, 'limit')
+exampleLedger = loadLedger(exampleDir)
+assert.equal(exampleLedger.words.alpha.examples.length, 3, 'the per-word example limit is enforced')
+assert.ok(new Set(exampleLedger.words.alpha.examples.map((item) => item.text.toLowerCase())).size === 3)
+const exampleJson = await callRoute(exampleEnv, 'GET', '/api/dsh-vocab-review/export.json?scope=all')
+const alphaExport = (Array.isArray(exampleJson.body) ? exampleJson.body : []).find((row) => row.word === 'alpha')
+assert.equal(alphaExport.examples.length, 3, 'examples are exported as JSON')
+const exampleCsv = await callRoute(exampleEnv, 'GET', '/api/dsh-vocab-review/export.csv?scope=all')
+assert.match(String(exampleCsv.body), /examples,spelling_correct,spelling_wrong/u)
+assert.match(String(exampleCsv.body), /The alpha wolf leads the pack\./u)
+console.log('PASS examples: source sentences stored, duplicates rejected, fresh fill + multiple examples, exported')
+
+// ── 55. Article import carries example sentences too ────────────────────
+const articleExampleDir = join(root, 'article-examples')
+const articleExampleEnv = freshEnv(articleExampleDir)
+const articleExample = await articleExampleEnv.tools.get('vocab_import_article').execute(
+  {
+    words: 'abandon, benefit',
+    examples: {
+      abandon: 'They had to abandon the car in the snow.',
+      benefit: 'Regular exercise has many benefits for your health.',
+    },
+  },
+  { agent: articleExampleEnv.agent },
+)
+assert.equal(articleExample.ok, true)
+assert.equal(articleExample.exampleAdded, 2)
+assert.deepEqual(articleExample.exampleNeeded, [])
+assert.equal(loadLedger(articleExampleDir).words.abandon.examples[0].text, 'They had to abandon the car in the snow.')
+console.log('PASS examples: article imports record their source sentences as well')
+
+// ── 56. Spelling stage: three clean correct answers graduate a word ──────
+const spellDir = join(root, 'spelling')
+const spellCfg = { spellingAfterCorrect: 3, queueSize: 1, maxRepsPerDay: 0, wrongPassPerDay: false }
+const spellExample = 'He decided to abandon the plan after the storm.'
+let spellEnv = freshEnv(spellDir, spellCfg)
+await spellEnv.tools.get('vocab_import').execute(
+  { words: 'abandon', examples: { abandon: spellExample } },
+  { agent: spellEnv.agent },
+)
+function prepareDue(dir) {
+  const data = loadLedger(dir)
+  data.words.abandon.dueAt = Date.now() - 1_000
+  data.words.abandon.lastResultAt = Date.now() - 5_000
+  writeFileSync(join(dir, 'ledger.json'), JSON.stringify(data))
+  return freshEnv(dir, spellCfg)
+}
+for (let round = 1; round <= 3; round++) {
+  const before = loadLedger(spellDir)
+  assert.equal(before.words.abandon.correct, round - 1)
+  assert.equal(before.pendingWord, 'abandon')
+  fireUser(spellEnv, '放弃')
+  fire(spellEnv, answerText('✅ abandon = 放弃'))
+  await settle()
+  const after = loadLedger(spellDir)
+  assert.equal(after.words.abandon.correct, round)
+  if (round < 3) {
+    spellEnv = prepareDue(spellDir)
+    const started = await post(spellEnv, 'start')
+    assert.equal(started.ok, true)
+    const stateNow = await state(spellEnv)
+    assert.equal(stateNow.pendingWord, 'abandon')
+    assert.equal(loadLedger(spellDir).pendingMode, 'meaning', `round ${round + 1} is still meaning recall`)
+    const meaningContext = spellEnv.contexts.find((definition) => definition.name === 'vocab-review-queue').text()
+    assert.match(meaningContext, /MODE: meaning/u)
+    assert.match(meaningContext, new RegExp(`例: ${spellExample.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}`, 'u'))
+  }
+}
+spellEnv = prepareDue(spellDir)
+assert.equal((await post(spellEnv, 'start')).ok, true)
+assert.equal(loadLedger(spellDir).pendingMode, 'spelling', 'after 3 consecutive correct answers the word is asked in spelling mode')
+const spellState = await state(spellEnv)
+assert.equal(spellState.spellingReady, 1)
+assert.equal(spellState.spellingAfterCorrect, 3)
+const spellingContext = spellEnv.contexts.find((definition) => definition.name === 'vocab-review-queue').text()
+assert.match(spellingContext, /MODE: spelling/u)
+assert.match(spellingContext, /QUESTION_LINE:\nQ: \[拼写\] 放弃/u)
+assert.doesNotMatch(spellingContext, /QUESTION_LINE:[\s\S]*例:/u, 'a spelling question never prints an English example')
+assert.doesNotMatch(spellingContext, new RegExp(spellExample.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'), 'u'))
+// Spelling is verified by the plugin; a bare model ✅ with no fresh answer is
+// not enough to advance the word.
+fire(spellEnv, answerText('✅ abandon = 放弃'))
+await settle()
+let unverifiedSpell = loadLedger(spellDir)
+assert.equal(unverifiedSpell.words.abandon.correct, 3, 'a spelling grade without a fresh typed answer is ignored')
+assert.equal(unverifiedSpell.words.abandon.spellingCorrect || 0, 0)
+assert.equal(unverifiedSpell.pendingWord, 'abandon')
+assert.equal(unverifiedSpell.pendingMode, 'spelling')
+// Case and final punctuation are free; the plugin accepts the exact spelling.
+fireUser(spellEnv, 'Abandon.')
+fire(spellEnv, answerText('✅ abandon = 放弃'))
+await settle()
+let spellLedger = loadLedger(spellDir)
+assert.equal(spellLedger.words.abandon.spellingCorrect, 1)
+assert.equal(spellLedger.words.abandon.correct, 4)
+assert.equal(spellLedger.words.abandon.streak, 4)
+assert.equal(spellLedger.words.abandon.tier, 'ok')
+assert.equal(spellLedger.dailyCounters.spelling, 1)
+assert.equal(spellLedger.pendingMode, null)
+// A misspelling is a mistake even when the model wrongly says ✅.
+spellEnv = prepareDue(spellDir)
+assert.equal((await post(spellEnv, 'start')).ok, true)
+assert.equal(loadLedger(spellDir).pendingMode, 'spelling')
+assert.match(spellEnv.contexts.find((definition) => definition.name === 'vocab-review-queue').text(), /Q: \[拼写\] 放弃/u)
+fireUser(spellEnv, 'abandn')
+fire(spellEnv, answerText('✅ abandon = 放弃'))
+await settle()
+spellLedger = loadLedger(spellDir)
+assert.equal(spellLedger.words.abandon.spellingWrong, 1, 'the misspelling is recorded as a spelling error')
+assert.equal(spellLedger.words.abandon.errors, 1, 'the model ✅ is overridden by the spelling check')
+assert.equal(spellLedger.words.abandon.tier, 'wrong')
+assert.equal(spellLedger.words.abandon.correct, 4, 'a failed spelling does not add a correct answer')
+assert.equal(spellLedger.lastConflict && spellLedger.lastConflict.mode, 'spelling')
+assert.equal(spellLedger.lastConflict && spellLedger.lastConflict.expected, 'abandon')
+assert.equal(spellLedger.dailyCounters.errors, 1)
+// Leaving the correct track drops the word back to meaning recall.
+spellEnv = prepareDue(spellDir)
+assert.equal((await post(spellEnv, 'start')).ok, true)
+assert.equal(loadLedger(spellDir).pendingMode, 'meaning', 'a misspelled word returns to meaning recall until it earns the spelling stage again')
+const backContext = spellEnv.contexts.find((definition) => definition.name === 'vocab-review-queue').text()
+assert.match(backContext, /QUESTION_LINE:\nQ: abandon\n例:/u)
+console.log('PASS spelling: 3 consecutive ✅ -> Q: [拼写] 中文; exact spelling accepted, misspelling vetoed and back to meaning recall')
+
+// ── 57. Only the pending word is graded; stale/control grades are ignored ─
+const pendingGuardDir = join(root, 'grade-guard')
+const pendingGuardEnv = freshEnv(pendingGuardDir, { queueSize: 2, maxRepsPerDay: 0, wrongPassPerDay: false })
+await pendingGuardEnv.tools.get('vocab_import').execute({ words: 'alpha, beta' }, { agent: pendingGuardEnv.agent })
+fireUser(pendingGuardEnv, '放弃')
+// A grade for a word that is NOT currently pending must not score it.
+fire(pendingGuardEnv, answerText('✅ beta = 好处'))
+await settle()
+let pendingGuardLedger = loadLedger(pendingGuardDir)
+assert.equal(pendingGuardLedger.words.beta.correct, 0, 'a non-pending word cannot be graded')
+assert.equal(pendingGuardLedger.words.beta.lastResultAt, null)
+assert.equal(pendingGuardLedger.pendingWord, 'alpha', 'the pending question is unchanged')
+assert.equal(pendingGuardLedger.dailyCounters.total, 1)
+// The real grade for the pending word still works with the fresh answer.
+fire(pendingGuardEnv, answerText('✅ alpha = 放弃'))
+await settle()
+pendingGuardLedger = loadLedger(pendingGuardDir)
+assert.equal(pendingGuardLedger.words.alpha.correct, 1)
+assert.equal(pendingGuardLedger.pendingWord, 'beta')
+await new Promise((resolve) => setTimeout(resolve, 1_600))
+// A late duplicate grade for alpha, long after the 1.5s guard, changes nothing.
+fire(pendingGuardEnv, answerText('✅ alpha = 放弃'))
+await settle()
+pendingGuardLedger = loadLedger(pendingGuardDir)
+assert.equal(pendingGuardLedger.words.alpha.correct, 1, 'a late duplicate grade cannot advance alpha twice')
+assert.equal(pendingGuardLedger.dailyCounters.total, 2, 'no extra question was counted')
+assert.equal(pendingGuardLedger.pendingWord, 'beta')
+console.log('PASS grading: only the pending word can be graded; a non-pending or late duplicate line is ignored')
+
+// ── 58. A re-asked word cannot be graded from the previous answer ───────
+const staleDir = join(root, 'stale-grade')
+const staleEnv = freshEnv(staleDir, { queueSize: 2, maxRepsPerDay: 0, wrongPassPerDay: true })
+await staleEnv.tools.get('vocab_import').execute({ words: 'alpha' }, { agent: staleEnv.agent })
+fireUser(staleEnv, 'x')
+fire(staleEnv, answerText('❌ alpha = 放弃'))
+await settle()
+let staleLedger = loadLedger(staleDir)
+assert.equal(staleLedger.words.alpha.errors, 1)
+assert.equal(staleLedger.pendingWord, 'alpha', 'the daily wrong pass re-asks alpha immediately')
+assert.equal(staleLedger.dailyCounters.total, 2)
+await new Promise((resolve) => setTimeout(resolve, 1_600))
+// No new user answer: this is a late grade for the previous ask, not an answer.
+fire(staleEnv, answerText('✅ alpha = 放弃'))
+await settle()
+staleLedger = loadLedger(staleDir)
+assert.equal(staleLedger.words.alpha.correct, 0, 'the previous answer cannot be reused for the re-asked word')
+assert.equal(staleLedger.words.alpha.errors, 1)
+assert.equal(staleLedger.dailyCounters.total, 2)
+assert.equal(staleLedger.pendingWord, 'alpha')
+// A control phrase is a fresh message too, but it is not an answer.
+fireUser(staleEnv, '继续复习')
+fire(staleEnv, answerText('✅ alpha = 放弃'))
+await settle()
+staleLedger = loadLedger(staleDir)
+assert.equal(staleLedger.words.alpha.correct, 0, 'a control phrase cannot be graded as an answer')
+assert.equal(staleLedger.dailyCounters.total, 2)
+assert.equal(staleLedger.pendingWord, 'alpha')
+console.log('PASS grading: after a re-ask, the previous answer and control phrases are not graded')
+
+// ── 59. Stop → Start resumes a review word without double-counting ─────
+const resumeReviewDir = join(root, 'resume-review')
+const resumeReviewCfg = { maxRepsPerDay: 0, wrongPassPerDay: false }
+const resumeReviewSeed = freshEnv(resumeReviewDir, resumeReviewCfg)
+await resumeReviewSeed.tools.get('vocab_import').execute({ words: 'alpha' }, { agent: resumeReviewSeed.agent })
+fireUser(resumeReviewSeed, '放弃')
+fire(resumeReviewSeed, answerText('✅ alpha = 放弃'))
+await settle()
+let resumeReviewLedger = loadLedger(resumeReviewDir)
+resumeReviewLedger.words.alpha.dueAt = Date.now() - 1_000
+resumeReviewLedger.words.alpha.lastResultAt = Date.now() - 5_000
+resumeReviewLedger.queue = []
+resumeReviewLedger.pendingWord = null
+resumeReviewLedger.pendingCounted = false
+resumeReviewLedger.loop = 'stopped'
+writeFileSync(join(resumeReviewDir, 'ledger.json'), JSON.stringify(resumeReviewLedger))
+const resumeReviewEnv = freshEnv(resumeReviewDir, resumeReviewCfg)
+assert.equal((await post(resumeReviewEnv, 'start')).ok, true)
+let resumeReviewState = await state(resumeReviewEnv)
+assert.equal(resumeReviewState.pendingWord, 'alpha', 'the review word is now pending')
+const resumeCount = resumeReviewState.counters.total
+assert.equal(resumeCount, 2, 'one new-word question plus one review question')
+await post(resumeReviewEnv, 'stop')
+assert.equal((await post(resumeReviewEnv, 'start')).ok, true)
+resumeReviewState = await state(resumeReviewEnv)
+assert.equal(resumeReviewState.pendingWord, 'alpha')
+assert.equal(resumeReviewState.counters.total, resumeCount, 'resuming a review word must not count it twice')
+assert.equal(loadLedger(resumeReviewDir).words.alpha.correct, 1)
+console.log('PASS resume: Stop → Start keeps a pending review question without double-counting')
+
+// ── 60. A wrong word that had today's pass waits for tomorrow's next one ─
+const parkedDir = join(root, 'wrong-pass-parked')
+const parkedEnv = freshEnv(parkedDir, { queueSize: 2, maxRepsPerDay: 0, wrongPassPerDay: true })
+await parkedEnv.tools.get('vocab_import').execute({ words: 'alpha' }, { agent: parkedEnv.agent })
+fireUser(parkedEnv, 'x')
+fire(parkedEnv, answerText('❌ alpha = 放弃'))
+await settle()
+let parkedLedger = loadLedger(parkedDir)
+assert.equal(parkedLedger.pendingWord, 'alpha', 'the wrong pass re-asks the failed word')
+assert.equal(parkedLedger.dailyCounters.total, 2)
+await new Promise((resolve) => setTimeout(resolve, 1_600))
+fireUser(parkedEnv, 'y')
+fire(parkedEnv, answerText('❌ alpha = 放弃'))
+await settle()
+parkedLedger = loadLedger(parkedDir)
+assert.equal(parkedLedger.words.alpha.errors, 2)
+assert.equal(parkedLedger.words.alpha.tier, 'wrong')
+assert.ok(parkedLedger.words.alpha.dueAt > Date.now() + 5 * 60 * 60_000, 'after its one daily pass the word is parked for tomorrow, not a 5-minute retry')
+assert.equal(parkedLedger.pendingWord, null, 'the scheduler does not keep a retry it refuses to serve')
+const parkedState = await state(parkedEnv)
+assert.equal(parkedState.dueNow, 0, 'the panel no longer shows a due word that Start cannot ask')
+assert.equal(parkedState.loop, 'idle')
+assert.equal(parkedState.idleReason.kind, 'no-due')
+console.log('PASS wrong pass: a word already asked today parks until tomorrow, so due count and Start agree')
+
+// ── 61. Weekly pending survives restart; timeout waits for next week ───
+const weeklyFixDir = join(root, 'weekly-fix')
+const weeklyFixSeed = freshEnv(weeklyFixDir, { weeklyFromHour: 0, weeklyToHour: 24 })
+await weeklyFixSeed.tools.get('vocab_import').execute({ words: 'alpha, beta' }, { agent: weeklyFixSeed.agent })
+const weeklyFixLedger = loadLedger(weeklyFixDir)
+weeklyFixLedger.weekly.lastAt = Date.now() - 8 * 86400_000
+weeklyFixLedger.loop = 'stopped'
+writeFileSync(join(weeklyFixDir, 'ledger.json'), JSON.stringify(weeklyFixLedger))
+const weeklyFixEnv = freshEnv(weeklyFixDir, { weeklyFromHour: 0, weeklyToHour: 24 })
+weeklyFixEnv.timerCallbacks[2]()
+await settle()
+assert.equal(weeklyFixEnv.prompts.length, 1, 'the weekly timer asks once')
+let weeklyFixAfter = loadLedger(weeklyFixDir)
+assert.ok(weeklyFixAfter.weekly.pendingAt, 'the request is marked pending')
+const weeklyFixEnv2 = freshEnv(weeklyFixDir, { weeklyFromHour: 0, weeklyToHour: 24 })
+assert.equal((await state(weeklyFixEnv2)).weekly.pending, true, 'a pending weekly request survives a restart')
+assert.equal(weeklyFixEnv2.prompts.length, 0, 'loading the ledger does not immediately re-ask')
+// Simulate the 15-minute timeout without waiting 15 minutes.
+weeklyFixAfter = loadLedger(weeklyFixDir)
+weeklyFixAfter.weekly.pendingAt = Date.now() - 16 * 60_000
+writeFileSync(join(weeklyFixDir, 'ledger.json'), JSON.stringify(weeklyFixAfter))
+const weeklyFixEnv3 = freshEnv(weeklyFixDir, { weeklyFromHour: 0, weeklyToHour: 24 })
+const weeklyPromptsBefore = weeklyFixEnv3.prompts.length
+weeklyFixEnv3.timerCallbacks[2]()
+await settle()
+assert.equal(weeklyFixEnv3.prompts.length, weeklyPromptsBefore, 'a 15-minute timeout must not trigger an immediate retry')
+weeklyFixAfter = loadLedger(weeklyFixDir)
+assert.equal(weeklyFixAfter.weekly.pendingAt, null, 'the timed-out pending state is cleared')
+assert.ok(weeklyFixAfter.weekly.lastAttemptAt > Date.now() - 5_000, 'the attempt time is recorded')
+assert.equal((await state(weeklyFixEnv3)).weekly.pending, false)
+assert.equal((await state(weeklyFixEnv3)).weekly.due, false, 'after a failed attempt the next automatic try waits for next week')
+console.log('PASS weekly retry: pending survives restart; a timeout waits for next week instead of retrying every minute')
+
+// ── 62. Re-importing only known words does not stop/replace the queue ────
+const existingOnlyDir = join(root, 'existing-only')
+const existingOnlyCfg = { dailyNewLimit: 1, maxRepsPerDay: 0, wrongPassPerDay: false }
+const existingOnlyEnv = freshEnv(existingOnlyDir, existingOnlyCfg)
+await existingOnlyEnv.tools.get('vocab_import').execute({ words: 'alpha' }, { agent: existingOnlyEnv.agent })
+await post(existingOnlyEnv, 'stop')
+const existingOnlyBefore = loadLedger(existingOnlyDir)
+assert.deepEqual(existingOnlyBefore.queue, ['alpha'])
+assert.equal(existingOnlyBefore.pendingWord, 'alpha')
+const existingOnlyImport = await existingOnlyEnv.tools.get('vocab_import').execute(
+  { words: 'alpha' },
+  { agent: existingOnlyEnv.agent },
+)
+assert.equal(existingOnlyImport.ok, true)
+assert.equal(existingOnlyImport.noNew, true, 'no new words were added')
+assert.equal(existingOnlyImport.blocked, false, 'a known-word re-import is not a daily-quota stop')
+assert.match(existingOnlyImport.message, /already in the library/u)
+const existingOnlyAfter = loadLedger(existingOnlyDir)
+assert.deepEqual(existingOnlyAfter.queue, ['alpha'], 'the current queue is kept')
+assert.equal(existingOnlyAfter.pendingWord, 'alpha', 'the pending question is kept')
+assert.equal(existingOnlyAfter.loop, 'stopped', 're-importing a known word does not start/stop the loop')
+assert.equal(existingOnlyAfter.dailyCounters.new, 1, 'no new-word quota was consumed')
+console.log('PASS import: re-importing known words does not block on quota or clear the current queue')
+
+// ── 63. First import after midnight rolls the daily counters over ────────
+const midnightImportDir = join(root, 'midnight-import')
+mkdirSync(midnightImportDir, { recursive: true })
+writeFileSync(
+  join(midnightImportDir, 'ledger.json'),
+  JSON.stringify({
+    version: 2,
+    plugin: 'dsh-vocab-review',
+    updatedAt: 0,
+    loop: 'stopped',
+    queue: [],
+    words: {},
+    dailyCounters: { date: '2000-01-01', new: 1, review: 0, total: 1, minutes: 0, errors: 0, fuzzy: 0 },
+  }),
+)
+const midnightEnv = freshEnv(midnightImportDir, { dailyNewLimit: 1 })
+const midnightImport = await midnightEnv.tools.get('vocab_import').execute(
+  { words: 'alpha' },
+  { agent: midnightEnv.agent },
+)
+assert.equal(midnightImport.ok, true)
+assert.equal(midnightImport.blocked, false, 'yesterday\'s used quota must not block today\'s import')
+assert.deepEqual(midnightImport.queue, ['alpha'])
+const midnightLedger = loadLedger(midnightImportDir)
+assert.equal(midnightLedger.dailyCounters.date, today(), 'the day rolls over before the quota is computed')
+assert.equal(midnightLedger.dailyCounters.new, 1)
+assert.equal(midnightLedger.pendingWord, 'alpha')
+console.log('PASS import: a first-of-day import rolls the daily counters before applying the new-word quota')
 
 rmSync(root, { recursive: true, force: true })
 console.log('\nALL CHECKS PASSED')

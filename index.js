@@ -56,6 +56,13 @@ const DEFAULTS = {
   // A word is not asked more than this many times in one day; after that its
   // next review is deferred to the next morning. 0 = unlimited.
   maxRepsPerDay: 3,
+  // After this many consecutive ✅ answers a word moves from meaning recall to
+  // spelling production: the plugin shows the Chinese meaning and the user types
+  // the English word. 0 disables the spelling stage.
+  spellingAfterCorrect: 3,
+  // How many unique example sentences are kept per word. Examples are unique
+  // across the whole library, so one sentence never teaches two words.
+  maxExamplesPerWord: 3,
   // The plugin re-checks a model `✅` against the meaning it stored last time,
   // but only when the user's typed answer is actually visible as a short reply.
   // A mismatch is scheduled as wrong: the model alone must not decide that a
@@ -219,6 +226,8 @@ function resolveConfig(config) {
     newWordsPerBatch: clampInt(raw.newWordsPerBatch, 0, 20, DEFAULTS.newWordsPerBatch),
     newWordOrder: raw.newWordOrder === 'import' ? 'import' : DEFAULTS.newWordOrder,
     maxRepsPerDay: clampInt(raw.maxRepsPerDay, 0, 20, DEFAULTS.maxRepsPerDay),
+    spellingAfterCorrect: clampInt(raw.spellingAfterCorrect, 0, 20, DEFAULTS.spellingAfterCorrect),
+    maxExamplesPerWord: clampInt(raw.maxExamplesPerWord, 1, 10, DEFAULTS.maxExamplesPerWord),
     verifyAnswers: raw.verifyAnswers === false ? false : DEFAULTS.verifyAnswers,
     vetoMode: raw.vetoMode === 'wrong' ? 'wrong' : DEFAULTS.vetoMode,
     articleMaxWords: clampInt(raw.articleMaxWords, 1, 100, DEFAULTS.articleMaxWords),
@@ -274,6 +283,118 @@ function normalizeWord(raw) {
     .replace(/^[«"'“”‘’(（]+/, '')
     .replace(/[»"'“”‘’()）.。,，;；:：!！?？]+$/, '')
     .trim()
+    .toLowerCase()
+}
+
+// ── Example sentences ─────────────────────────────────────────────────────
+// A word can carry up to maxExamplesPerWord unique sentences. "Unique" is
+// library-wide: if the same sentence would be attached to a second word, the
+// second one is rejected so the model writes a fresh sentence instead. That is
+// the "重复就造新句子" rule, enforced by the plugin rather than trusted to the
+// model.
+const EXAMPLE_MAX_CHARS = 400
+
+function cleanExampleText(raw) {
+  let text = String(raw === undefined || raw === null ? '' : raw).replace(/\s+/gu, ' ').trim()
+  text = text.replace(/^["“”'‘’]+|["“”'‘’]+$/gu, '').trim()
+  text = text.replace(/^(?:例|例句|example|sentence)\s*[:：]\s*/iu, '').trim()
+  if (text.length < 4 || text.length > EXAMPLE_MAX_CHARS) return ''
+  return text
+}
+
+/** Comparison key: case, spacing and sentence-final punctuation do not matter. */
+function exampleKey(raw) {
+  return cleanExampleText(raw)
+    .toLowerCase()
+    .replace(/[’‘]/gu, "'")
+    .replace(/\s+/gu, ' ')
+    .replace(/[.!?。！？…]+$/u, '')
+    .trim()
+}
+
+/** Does one token look like the base word or a regular inflection of it? */
+function tokenIsWordForm(token, word) {
+  let value = String(token || '').toLowerCase().replace(/[’‘]/gu, "'")
+  value = value.replace(/['’]s$/iu, '')
+  if (value === word) return true
+  if (word.length < 3) return false
+  const forms = new Set([
+    `${word}s`, `${word}es`, `${word}ed`, `${word}ing`, `${word}d`,
+    `${word}er`, `${word}est`, `${word}ly`,
+  ])
+  if (word.endsWith('e')) {
+    const stem = word.slice(0, -1)
+    forms.add(`${stem}ing`); forms.add(`${stem}ed`); forms.add(`${stem}er`); forms.add(`${stem}est`)
+  }
+  if (word.endsWith('y')) {
+    const stem = word.slice(0, -1)
+    forms.add(`${stem}ies`); forms.add(`${stem}ied`); forms.add(`${stem}ier`); forms.add(`${stem}iest`); forms.add(`${stem}ily`)
+  }
+  if (/[^aeiou][aeiou][^aeiouwxy]$/u.test(word)) {
+    forms.add(`${word}${word.slice(-1)}ing`); forms.add(`${word}${word.slice(-1)}ed`)
+  }
+  return forms.has(value)
+}
+
+function sentenceHasWordForm(sentence, word) {
+  const tokens = String(sentence || '').match(/[A-Za-z][A-Za-z'’-]*/gu) || []
+  return tokens.some((token) => tokenIsWordForm(token, word))
+}
+
+/**
+ * Parse the `examples` tool argument. Accepts a JSON object/array or compact
+ * "word: sentence" lines, so a model that serialises it as a string still works.
+ * Returns Map<normalized word, string[]>.
+ */
+function parseExamplesInput(value) {
+  const result = new Map()
+  const add = (wordRaw, sentenceRaw) => {
+    const word = normalizeWord(String(wordRaw === undefined || wordRaw === null ? '' : wordRaw))
+    if (!/^[a-z][a-z'-]*$/u.test(word) || word.length > 40) return
+    const items = Array.isArray(sentenceRaw) ? sentenceRaw : [sentenceRaw]
+    for (const item of items) {
+      const text = cleanExampleText(typeof item === 'string' ? item : item && (item.text || item.sentence))
+      if (!text) continue
+      const list = result.get(word) || []
+      if (!list.some((existing) => exampleKey(existing) === exampleKey(text))) list.push(text)
+      result.set(word, list)
+    }
+  }
+  let data = value
+  if (typeof data === 'string') {
+    const raw = data.trim()
+    if (!raw) return result
+    try {
+      data = JSON.parse(raw)
+    } catch {
+      for (const line of raw.split(/\r?\n/u)) {
+        const match = /^\s*(?:[-*]\s*)?([A-Za-z][A-Za-z'’-]*)\s*(?:[:：=]|->|=>|—|–)\s*(.+)$/u.exec(line)
+        if (match) add(match[1], match[2])
+      }
+      return result
+    }
+  }
+  if (Array.isArray(data)) {
+    for (const item of data) {
+      if (item && typeof item === 'object') add(item.word, item.sentence || item.example || item.text || item.examples)
+    }
+    return result
+  }
+  if (data && typeof data === 'object') {
+    for (const [word, sentences] of Object.entries(data)) add(word, sentences)
+  }
+  return result
+}
+
+/** Normalize a typed spelling answer: case, quotes and final punctuation are free. */
+function normalizeSpellingAnswer(raw) {
+  return String(raw === undefined || raw === null ? '' : raw)
+    .replace(/^\s*\[qq\]\s*/iu, '')
+    .trim()
+    .replace(/^[\s"'“”‘’(（\[]+/u, '')
+    .replace(/[\s"'“”‘’).。!！?？,，;；:：\]】]+$/u, '')
+    .replace(/[’‘]/gu, "'")
+    .replace(/\s+/gu, ' ')
     .toLowerCase()
 }
 
@@ -461,7 +582,7 @@ export function apply(ctx, config) {
 
   // ── Persistence ──────────────────────────────────────────────────────────
   function freshCounters() {
-    return { date: todayKey(), new: 0, review: 0, total: 0, minutes: 0, errors: 0, fuzzy: 0 }
+    return { date: todayKey(), new: 0, review: 0, total: 0, minutes: 0, errors: 0, fuzzy: 0, spelling: 0 }
   }
 
   function freshState() {
@@ -476,6 +597,7 @@ export function apply(ctx, config) {
       queueCreatedAt: null,
       pendingWord: null,
       pendingCounted: false,
+      pendingMode: null,
       lastTickAt: null,
       dailyCounters: freshCounters(),
       history: [],
@@ -510,6 +632,27 @@ export function apply(ctx, config) {
 
   function sanitizeWord(key, value) {
     const stage = Number.isFinite(value.stage) ? Math.max(0, Math.trunc(value.stage)) : 0
+    const createdAt = Number.isFinite(value.createdAt) ? value.createdAt : Date.now()
+    const examples = []
+    const seenExamples = new Set()
+    const rawExamples = Array.isArray(value.examples)
+      ? value.examples
+      : value.example
+        ? [{ text: value.example, at: createdAt, source: 'legacy' }]
+        : []
+    for (const entry of rawExamples) {
+      const rawText = typeof entry === 'string' ? entry : entry && entry.text
+      const text = cleanExampleText(rawText)
+      if (!text) continue
+      const exampleId = exampleKey(text)
+      if (!exampleId || seenExamples.has(exampleId)) continue
+      seenExamples.add(exampleId)
+      examples.push({
+        text,
+        at: Number.isFinite(entry && entry.at) ? entry.at : createdAt,
+        source: entry && entry.source === 'example-tool' ? 'example-tool' : entry && entry.source === 'import' ? 'import' : 'legacy',
+      })
+    }
     return {
       word: typeof value.word === 'string' && value.word ? value.word : key,
       display: typeof value.display === 'string' && value.display ? value.display : key,
@@ -517,11 +660,12 @@ export function apply(ctx, config) {
       meanings: Array.isArray(value.meanings)
         ? value.meanings.filter((item) => typeof item === 'string' && item).slice(-4)
         : [],
+      examples: examples.slice(0, cfg.maxExamplesPerWord),
       freq: value.freq === 'high' || value.freq === 'low' || value.freq === 'normal' ? value.freq : 'normal',
       stage: Math.min(stage, cfg.ladderMinutes.length - 1),
       ease: clampEase(value.ease),
       dueAt: Number.isFinite(value.dueAt) ? value.dueAt : Date.now(),
-      createdAt: Number.isFinite(value.createdAt) ? value.createdAt : Date.now(),
+      createdAt,
       lastAskedAt: Number.isFinite(value.lastAskedAt) ? value.lastAskedAt : null,
       lastResultAt: Number.isFinite(value.lastResultAt) ? value.lastResultAt : null,
       lastErrorAt: Number.isFinite(value.lastErrorAt) ? value.lastErrorAt : null,
@@ -529,6 +673,8 @@ export function apply(ctx, config) {
       correct: Number.isFinite(value.correct) ? value.correct : 0,
       errors: Number.isFinite(value.errors) ? value.errors : 0,
       fuzzy: Number.isFinite(value.fuzzy) ? value.fuzzy : 0,
+      spellingCorrect: Number.isFinite(value.spellingCorrect) ? value.spellingCorrect : 0,
+      spellingWrong: Number.isFinite(value.spellingWrong) ? value.spellingWrong : 0,
       lapses: Number.isFinite(value.lapses) ? value.lapses : 0,
       reps: Number.isFinite(value.reps) ? value.reps : 0,
       repsDate: typeof value.repsDate === 'string' ? value.repsDate : '',
@@ -579,6 +725,7 @@ export function apply(ctx, config) {
         if (parsed.loop === 'running' || parsed.loop === 'stopped' || parsed.loop === 'idle') next.loop = parsed.loop
         if (typeof parsed.pendingWord === 'string') next.pendingWord = parsed.pendingWord
         if (parsed.pendingCounted === true) next.pendingCounted = true
+        if (parsed.pendingMode === 'spelling' || parsed.pendingMode === 'meaning') next.pendingMode = parsed.pendingMode
         if (Number.isFinite(parsed.lastTickAt)) next.lastTickAt = parsed.lastTickAt
         if (parsed.dailyCounters && typeof parsed.dailyCounters === 'object') {
           next.dailyCounters = {
@@ -589,6 +736,7 @@ export function apply(ctx, config) {
             minutes: Number.isFinite(parsed.dailyCounters.minutes) ? parsed.dailyCounters.minutes : 0,
             errors: Number.isFinite(parsed.dailyCounters.errors) ? parsed.dailyCounters.errors : 0,
             fuzzy: Number.isFinite(parsed.dailyCounters.fuzzy) ? parsed.dailyCounters.fuzzy : 0,
+            spelling: Number.isFinite(parsed.dailyCounters.spelling) ? parsed.dailyCounters.spelling : 0,
           }
         }
         if (parsed.quota && typeof parsed.quota === 'object' && typeof parsed.quota.message === 'string') next.quota = parsed.quota
@@ -613,6 +761,10 @@ export function apply(ctx, config) {
         if (parsed.weekly && typeof parsed.weekly === 'object') {
           if (Number.isFinite(parsed.weekly.lastAt)) next.weekly.lastAt = parsed.weekly.lastAt
           if (Number.isFinite(parsed.weekly.lastAttemptAt)) next.weekly.lastAttemptAt = parsed.weekly.lastAttemptAt
+          // A report request waiting for the model must survive a restart;
+          // otherwise the next timer tick asks for it again.
+          if (Number.isFinite(parsed.weekly.pendingAt)) next.weekly.pendingAt = parsed.weekly.pendingAt
+          if (typeof parsed.weekly.pendingSessionId === 'string') next.weekly.pendingSessionId = parsed.weekly.pendingSessionId
           if (parsed.weekly.report && typeof parsed.weekly.report === 'object') next.weekly.report = parsed.weekly.report
           if (Array.isArray(parsed.weekly.reports)) next.weekly.reports = parsed.weekly.reports.slice(-8)
         }
@@ -670,7 +822,11 @@ export function apply(ctx, config) {
       if (next.pendingWord && !next.queue.includes(next.pendingWord)) {
         next.pendingWord = null
         next.pendingCounted = false
+        next.pendingMode = null
       }
+      // Ledgers written before the spelling stage had no pendingMode; such a
+      // pending question was a meaning question, so resume it as one.
+      if (next.pendingWord && !next.pendingMode) next.pendingMode = 'meaning'
       return next
     } catch (error) {
       ctx.logger?.warn?.(`${PLUGIN}: could not read ${ledgerPath}: ${String(error)}`)
@@ -1088,7 +1244,7 @@ export function apply(ctx, config) {
       }
       const head = state.words[state.queue[0]]
       if (head) {
-        await sendToQqChat(message, `🔁 错词专项开始：过一遍 ${pool} 个错词（不占新词额度）。第一题：Q: ${head.word}`)
+        await sendToQqChat(message, `🔁 错词专项开始：过一遍 ${pool} 个错词（不占新词额度）。第一题：\n${questionLine(head)}`)
       }
       return true
     }
@@ -1159,8 +1315,19 @@ export function apply(ctx, config) {
     return selectedSessionId() === binding.sessionId
   }
 
-  function questionLine(word) {
-    return `Q: ${word && typeof word.word === 'string' ? word.word : ''}`
+  // In meaning mode the word plus its unique example sentence(s) are shown. In
+  // spelling mode only the Chinese meaning is shown: printing an English example
+  // would give the spelling away.
+  function questionLine(word, mode) {
+    if (!word) return 'Q: '
+    if ((mode || activeMode(word)) === 'spelling') return `Q: [拼写] ${word.meaning || ''}`
+    const lines = [`Q: ${typeof word.word === 'string' ? word.word : ''}`]
+    for (const example of wordExamples(word)) lines.push(`例: ${example}`)
+    return lines.join('\n')
+  }
+
+  function askFirstInstruction(word) {
+    return `Ask only the first question now:\n${questionLine(word)}`
   }
 
   // A pushed question must not overtake the graded answer the QQ bot is still
@@ -1238,6 +1405,105 @@ export function apply(ctx, config) {
     return word.lastResultAt === null
   }
 
+  // ── Example sentences + spelling-stage helpers ───────────────────────────
+  function wordExamples(word) {
+    if (!word) return []
+    return (Array.isArray(word.examples) ? word.examples : [])
+      .map((entry) => cleanExampleText(typeof entry === 'string' ? entry : entry && entry.text))
+      .filter(Boolean)
+  }
+
+  /** sentence key -> owning word, for the library-wide uniqueness rule. */
+  function exampleOwners() {
+    const owners = new Map()
+    for (const word of entries()) {
+      for (const text of wordExamples(word)) {
+        const key = exampleKey(text)
+        if (key && !owners.has(key)) owners.set(key, word.word)
+      }
+    }
+    return owners
+  }
+
+  /**
+   * Attach one sentence if it is new, unique, uses the word and the word still
+   * has room. Returns { status: 'added'|'existing'|'duplicate'|'no-word'|'full' }.
+   */
+  function attachExample(word, rawSentence, source, owners) {
+    if (!word) return { status: 'unknown-word' }
+    const text = cleanExampleText(rawSentence)
+    if (!text) return { status: 'invalid' }
+    const key = exampleKey(text)
+    const owner = owners.get(key)
+    if (owner === word.word) return { status: 'existing' }
+    if (owner) return { status: 'duplicate', owner }
+    if (!sentenceHasWordForm(text, word.word)) return { status: 'no-word' }
+    const current = Array.isArray(word.examples) ? word.examples : []
+    if (current.length >= cfg.maxExamplesPerWord) return { status: 'full' }
+    word.examples = [...current, { text, at: Date.now(), source: source || 'manual' }]
+    owners.set(key, word.word)
+    return { status: 'added' }
+  }
+
+  /**
+   * Attach examples from an import. Duplicates (including the same sentence
+   * offered for two words at once) are rejected, and any included word left
+   * without a sentence is reported in `exampleNeeded` so the model can write a
+   * fresh one.
+   */
+  function importExamples(exampleMap, keys) {
+    const owners = exampleOwners()
+    const added = []
+    const rejected = []
+    const included = new Set(keys)
+    for (const [wordKey, sentences] of exampleMap) {
+      if (!included.has(wordKey)) continue
+      const word = state.words[wordKey]
+      if (!word) continue
+      for (const sentence of sentences) {
+        const outcome = attachExample(word, sentence, 'import', owners)
+        if (outcome.status === 'added') added.push({ word: wordKey, sentence })
+        else if (outcome.status === 'duplicate') rejected.push({ word: wordKey, sentence, reason: 'duplicate', owner: outcome.owner })
+        else if (outcome.status === 'no-word') rejected.push({ word: wordKey, sentence, reason: 'missing-word' })
+        else if (outcome.status === 'full') rejected.push({ word: wordKey, sentence, reason: 'limit' })
+      }
+    }
+    const exampleNeeded = keys.filter((wordKey) => state.words[wordKey] && wordExamples(state.words[wordKey]).length === 0)
+    return { added, rejected, exampleNeeded }
+  }
+
+  /**
+   * After `spellingAfterCorrect` consecutive correct answers (and never while a
+   * word is new/wrong/doubtful) a word graduates from Chinese-meaning recall to
+   * spelling production. A wrong or doubtful answer resets the streak, so the
+   * word goes back to meaning recall until it earns the spelling stage again.
+   */
+  function questionMode(word) {
+    if (!word || cfg.spellingAfterCorrect <= 0) return 'meaning'
+    if (isNewWord(word) || word.tier !== 'ok') return 'meaning'
+    if (typeof word.meaning !== 'string' || !word.meaning.trim()) return 'meaning'
+    const threshold = cfg.spellingAfterCorrect
+    return (word.streak || 0) >= threshold && (word.correct || 0) >= threshold ? 'spelling' : 'meaning'
+  }
+
+  /** The mode of the question actually pending, so resume never changes it. */
+  function activeMode(word) {
+    if (word && state.pendingWord === word.word && (state.pendingMode === 'spelling' || state.pendingMode === 'meaning')) {
+      return state.pendingMode
+    }
+    return questionMode(word)
+  }
+
+  /** The mode used to grade a word; the pending question's mode wins. */
+  function answerMode(key) {
+    const word = state.words[key]
+    if (!word) return 'meaning'
+    if (state.pendingWord === key && (state.pendingMode === 'spelling' || state.pendingMode === 'meaning')) {
+      return state.pendingMode
+    }
+    return questionMode(word)
+  }
+
   /** How many new words may still be asked today (0 = no daily cap). */
   function newWordsLeft() {
     const remainingNew = entries().filter((word) => isNewWord(word)).length
@@ -1313,6 +1579,8 @@ export function apply(ctx, config) {
     word.lastAskedAt = Date.now()
     state.pendingWord = word.word
     state.pendingCounted = true
+    state.pendingMode = questionMode(word)
+    pendingAskedUserSeq = userMessageSeq
     state.lastTickAt = Date.now()
     saveLedger()
   }
@@ -1340,6 +1608,7 @@ export function apply(ctx, config) {
     state.loop = 'idle'
     state.pendingWord = null
     state.pendingCounted = false
+    state.pendingMode = null
     state.idleReason = {
       kind: typeof meta.kind === 'string' ? meta.kind : 'empty',
       at: Date.now(),
@@ -1590,7 +1859,10 @@ export function apply(ctx, config) {
     const head = state.words[headKey]
     // Resuming the exact question that was already counted (e.g. Stop then
     // Start) must not count it twice or reorder the queue.
-    if (head && state.pendingWord === headKey && state.pendingCounted && head.lastResultAt === null) {
+    // Any tracked word (new or a due review) can be pending here as long as its
+    // answer has not been recorded — recordAnswer clears pendingWord. Restricting
+    // this to new words made Stop → Start count a review question a second time.
+    if (head && state.pendingWord === headKey && state.pendingCounted) {
       markTick()
       saveLedger()
       return { ok: true, word: head, resumed: true }
@@ -1680,6 +1952,7 @@ export function apply(ctx, config) {
     if (state.pendingWord && !state.queue.includes(state.pendingWord)) {
       state.pendingWord = null
       state.pendingCounted = false
+      state.pendingMode = null
     }
     state.loop = 'running'
     state.quota = null
@@ -1726,6 +1999,7 @@ export function apply(ctx, config) {
     state.queue = []
     state.pendingWord = null
     state.pendingCounted = false
+    state.pendingMode = null
     saveLedger()
     const result = startLoop(target)
     if (!result.ok) {
@@ -1742,7 +2016,13 @@ export function apply(ctx, config) {
   // pending word's stored meaning is compared with what the user actually
   // typed. The last user message is kept in memory only; a fresh process has
   // no answer to re-check.
-  let lastUserMessage = { text: '', at: 0, sessionId: '' }
+  let lastUserMessage = { text: '', at: 0, sessionId: '', seq: 0, consumed: false }
+  // Monotonic user-turn sequence. The answer for a question must be a user
+  // message that arrived AFTER that question was counted — timestamps alone
+  // cannot tell two events in the same millisecond apart, and reusing the
+  // previous answer for a re-asked word was a real double-advance bug.
+  let userMessageSeq = 0
+  let pendingAskedUserSeq = 0
 
   // DSH attaches `<system-reminder>…</system-reminder>` blocks (session facts,
   // file policy, …) to the user turn. They are not the answer: stripping them
@@ -1780,18 +2060,36 @@ export function apply(ctx, config) {
       text: clean,
       at: Date.now(),
       sessionId: typeof sessionId === 'string' ? sessionId : '',
+      seq: ++userMessageSeq,
+      consumed: false,
     }
   }
 
-  function takeUserAnswer(sessionId) {
-    if (!lastUserMessage.text) return null
-    if (Date.now() - lastUserMessage.at > 5 * 60_000) return null
-    if (sessionId && lastUserMessage.sessionId && sessionId !== lastUserMessage.sessionId) return null
+  /**
+   * Classify the last user turn for grading the pending question:
+   * - answer: a plausible reply typed after this question was asked;
+   * - blocked: a stale turn (asked earlier) or a control phrase (开始/继续/停止).
+   *   An assistant grade then cannot belong to the pending question — accepting
+   *   it would score a late/repeated grade, or grade without any new answer;
+   * - none: no user turn is visible (e.g. a channel that does not surface it);
+   *   keep the old behaviour of trusting the model there.
+   */
+  function readUserAnswer(sessionId, key) {
+    if (!lastUserMessage.text) return { has: false, answer: null, blocked: false }
+    if (Date.now() - lastUserMessage.at > 5 * 60_000) return { has: false, answer: null, blocked: false }
+    if (lastUserMessage.consumed) return { has: true, answer: null, blocked: true }
+    if (sessionId && lastUserMessage.sessionId && sessionId !== lastUserMessage.sessionId) {
+      return { has: true, answer: null, blocked: true }
+    }
+    if (lastUserMessage.seq <= pendingAskedUserSeq) {
+      return { has: true, answer: null, blocked: true }
+    }
     const text = stripInjected(lastUserMessage.text.replace(/^\s*\[qq\]\s*/i, ''))
-    if (!looksLikeAnswer(text)) return null
-    if (text === cfg.startPrompt || text === cfg.continuePrompt) return null
-    if (STOP_WORDS.test(text) || CONTROL_ANSWER.test(text)) return null
-    return text
+    if (!looksLikeAnswer(text)) return { has: true, answer: null, blocked: false }
+    if (text === cfg.startPrompt || text === cfg.continuePrompt || STOP_WORDS.test(text) || CONTROL_ANSWER.test(text)) {
+      return { has: true, answer: null, blocked: true }
+    }
+    return { has: true, answer: text, blocked: false }
   }
 
   // A stored meaning is a short gloss, possibly listing alternatives. Matching
@@ -1829,11 +2127,44 @@ export function apply(ctx, config) {
   function gradeAnswer(key, modelVerdict, meaning, sessionId) {
     const word = state.words[key]
     if (!word) return false
-    const answerText = takeUserAnswer(sessionId) || ''
+    // Only the pending question can be graded. Any other line (an old grade, a
+    // word from the wrong pool, a word mentioned in chat) is ignored.
+    if (!state.pendingWord || state.pendingWord !== key) return false
+    const mode = answerMode(key)
+    const user = readUserAnswer(sessionId, key)
+    if (user.blocked || (mode === 'spelling' && !user.answer)) {
+      ctx.logger?.info?.(
+        `${PLUGIN}: [grade] ignored ${user.blocked ? 'stale/control' : 'unverified spelling'} grade for word=${key}`,
+      )
+      return false
+    }
+    const answerText = user.answer || ''
     let verdict = modelVerdict
     let fuzzyFactor = 0.5
     let extraMeaning = ''
-    if (verdict === 'correct' && answerText) {
+    if (mode === 'spelling' && answerText) {
+      // The user was asked for the English spelling of a Chinese meaning. The
+      // plugin is authoritative here: a misspelling is wrong even if the model
+      // accepted it, and an exact spelling is right even if the model hesitated.
+      const expected = normalizeSpellingAnswer(word.word)
+      const actual = normalizeSpellingAnswer(answerText)
+      const exact = Boolean(expected) && actual === expected
+      if (verdict === 'correct' && !exact) {
+        const conflict = {
+          word: key,
+          at: Date.now(),
+          answer: answerText.slice(0, 80),
+          expected: word.word.slice(0, 80),
+          mode: 'spelling',
+        }
+        state.lastConflict = conflict
+        state.conflicts = [...(Array.isArray(state.conflicts) ? state.conflicts : []), conflict].slice(-20)
+        ctx.logger?.info?.(`${PLUGIN}: [grade] spelling veto word=${key} answer=${JSON.stringify(answerText.slice(0, 40))}`)
+      }
+      verdict = exact ? 'correct' : 'wrong'
+      fuzzyFactor = 0.5
+      extraMeaning = ''
+    } else if (verdict === 'correct' && answerText) {
       if (NOT_ANSWERED.test(answerText.trim())) {
         verdict = 'wrong'
       } else {
@@ -1870,10 +2201,13 @@ export function apply(ctx, config) {
         }
       }
     }
-    const recorded = recordAnswer(key, verdict, meaning, sessionId, { fuzzyFactor, extraMeaning })
+    const recorded = recordAnswer(key, verdict, meaning, sessionId, { fuzzyFactor, extraMeaning, mode })
     if (recorded) {
+      // One answer authorises exactly one grade. A late duplicate line for a
+      // re-asked word (even in the same millisecond) can no longer reuse it.
+      if (lastUserMessage.text) lastUserMessage = { ...lastUserMessage, consumed: true }
       ctx.logger?.info?.(
-        `${PLUGIN}: [grade] word=${key} verdict=${verdict}${verdict === 'fuzzy' ? ` factor=${fuzzyFactor}` : ''}${extraMeaning ? ' partial=1' : ''}`,
+        `${PLUGIN}: [grade] word=${key} mode=${mode} verdict=${verdict}${verdict === 'fuzzy' ? ` factor=${fuzzyFactor}` : ''}${extraMeaning ? ' partial=1' : ''}`,
       )
     }
     return recorded
@@ -1901,6 +2235,7 @@ export function apply(ctx, config) {
       if (!bank.includes(extra)) word.meanings = [...(word.meanings || []), extra].slice(-4)
     }
     word.lastResultAt = now
+    const mode = options.mode === 'spelling' ? 'spelling' : 'meaning'
     const previousTier = word.tier === 'wrong' || word.tier === 'fuzzy' ? word.tier : 'ok'
     if (verdict === 'fuzzy') {
       // Doubtful track: its own short ladder (10m → 4h → 1d → 3d) while the
@@ -1948,6 +2283,19 @@ export function apply(ctx, config) {
       word.dueAt = now + Math.round(cfg.retryDelayMinutes * 60_000)
       state.dailyCounters.errors = (state.dailyCounters.errors || 0) + 1
     }
+    if (mode === 'spelling') {
+      state.dailyCounters.spelling = (state.dailyCounters.spelling || 0) + 1
+      if (verdict === 'correct') word.spellingCorrect = (word.spellingCorrect || 0) + 1
+      else if (verdict === 'wrong') word.spellingWrong = (word.spellingWrong || 0) + 1
+    }
+    // A wrong word that already had its once-a-day wrong-pool pass must not keep
+    // a 5-minute retry that the scheduler will then refuse to serve (it would
+    // show as due while Start reports "nothing is due"). Park it at tomorrow's
+    // start instead; the word still gets its next pass tomorrow.
+    if (verdict === 'wrong' && cfg.wrongPassPerDay !== false) {
+      const pass = wrongPassState()
+      if (pass.asked.includes(word.word)) word.dueAt = Math.max(word.dueAt, nextDayStart(now))
+    }
     // Stop asking the same word over and over inside one day.
     applyDailyCap(word)
     const queued = state.queue.indexOf(key)
@@ -1955,6 +2303,7 @@ export function apply(ctx, config) {
     if (state.pendingWord === key) {
       state.pendingWord = null
       state.pendingCounted = false
+      state.pendingMode = null
     }
     if (typeof sessionId === 'string' && sessionId) state.activeSessionId = sessionId
     markTick()
@@ -1969,6 +2318,9 @@ export function apply(ctx, config) {
   //   words dropped, the batch capped, and the loop does NOT auto-start so the
   //   user can see the picked list first).
   function importWords(raw, sessionId, options = {}) {
+    // An import can be the first action of a new day: roll the counters over
+    // before computing today's new-word budget.
+    ensureDay()
     const article = options.article === true
     const examLevel = normalizeExamLevel(options.examLevel, cfg.examLevel)
     // A QQ image import only fills the ledger: the user starts the review from
@@ -2036,6 +2388,7 @@ export function apply(ctx, config) {
         display: item.word,
         meaning: '',
         meanings: [],
+        examples: [],
         freq: classifyFrequency(item.word, item.freq),
         freqTagged: Boolean(item.freq),
         stage: 0,
@@ -2049,6 +2402,8 @@ export function apply(ctx, config) {
         correct: 0,
         errors: 0,
         fuzzy: 0,
+        spellingCorrect: 0,
+        spellingWrong: 0,
         lapses: 0,
         reps: 0,
         repsDate: '',
@@ -2099,6 +2454,7 @@ export function apply(ctx, config) {
           display: item.word,
           meaning: '',
           meanings: [],
+          examples: [],
           freq: classifyFrequency(item.word, item.freq),
           freqTagged: Boolean(item.freq),
           stage: 0,
@@ -2112,6 +2468,8 @@ export function apply(ctx, config) {
           correct: 0,
           errors: 0,
           fuzzy: 0,
+          spellingCorrect: 0,
+          spellingWrong: 0,
           lapses: 0,
           reps: 0,
           repsDate: '',
@@ -2130,6 +2488,11 @@ export function apply(ctx, config) {
     const extraKeys = extrasList.map((item) => item.word).filter((word) => extraIncluded.has(word))
     // Underlined words first, then the exam high-frequency extras.
     const keys = [...baseKeys, ...extraKeys.filter((word) => !baseKeys.includes(word))]
+    // Example sentences supplied with this import: the source sentence where one
+    // exists, otherwise a fresh sentence written by the model. A duplicate
+    // (already used here, or offered for two words) is rejected; the result lists
+    // words that still need a unique example.
+    const exampleResult = importExamples(parseExamplesInput(options.examples), keys)
     const meta = {
       skippedBasic,
       notExam,
@@ -2144,6 +2507,9 @@ export function apply(ctx, config) {
       extraOverLimit,
       extraExisting,
       includeHighFreq: cfg.includeHighFreq,
+      exampleAdded: exampleResult.added.length,
+      exampleNeeded: exampleResult.exampleNeeded,
+      exampleRejected: exampleResult.rejected,
     }
     // Remember what the last import looked like so the panel can warn when an
     // image probably lost words ("可能是识别不完整").
@@ -2156,10 +2522,34 @@ export function apply(ctx, config) {
       skippedBasic: skippedBasic.length,
       notExam: notExam.length,
       overLimit: overLimit.length,
+      examples: exampleResult.added.length,
     }
     ctx.logger?.info?.(
-      `${PLUGIN}: [import] mode=${article ? 'article' : 'list'} parsed=${candidates.length} added=${accepted.length} extras=${extraAccepted.length} basic=${skippedBasic.length} out=${notExam.length} capped=${overLimit.length}`,
+      `${PLUGIN}: [import] mode=${article ? 'article' : 'list'} parsed=${candidates.length} added=${accepted.length} extras=${extraAccepted.length} basic=${skippedBasic.length} out=${notExam.length} capped=${overLimit.length} examples=${exampleResult.added.length} exampleGaps=${exampleResult.exampleNeeded.length}`,
     )
+    // New words from this import: the underlined list plus any accepted
+    // exam-high-frequency extras. Re-importing only known words changes
+    // nothing about the schedule. Do not
+    // discard the current queue or report a quota stop just because there were
+    // no new words to start.
+    const acceptedAll = [...accepted, ...extraAccepted]
+    if (acceptedAll.length === 0) {
+      saveLedger()
+      return {
+        ok: true,
+        noNew: true,
+        blocked: false,
+        deferred: false,
+        article,
+        qqPending: fromQqImage,
+        words: keys,
+        added: [],
+        existing: existingKeys,
+        queue: state.queue.slice(),
+        routed: selectedSessionId(),
+        ...meta,
+      }
+    }
     if (typeof sessionId === 'string' && sessionId) state.activeSessionId = sessionId
     // Route the review to the selected conversation. When the words were
     // imported from a different session, the queue waits for Start there.
@@ -2168,8 +2558,11 @@ export function apply(ctx, config) {
     // Phase 1 is capped by the daily new-word budget: an import after the day's
     // 20 new words must not ask more of them today.
     const allowedToday = newWordsLeft()
-    const startable = keys
-      .map((key) => state.words[key])
+    // Only the words newly accepted by this import enter the new-word queue;
+    // re-imported existing words keep their own schedule. Daily budget applies
+    // to these new words only.
+    const startable = acceptedAll
+      .map((item) => state.words[item.word])
       .filter(Boolean)
       .sort(newWordComparator)
       .slice(0, Math.min(cfg.queueSize, allowedToday))
@@ -2178,6 +2571,7 @@ export function apply(ctx, config) {
     state.queueCreatedAt = now
     state.pendingWord = null
     state.pendingCounted = false
+    state.pendingMode = null
     state.quota = null
     state.idleReason = null
     const sameSession = Boolean(sessionId) && routed === sessionId
@@ -2236,6 +2630,7 @@ export function apply(ctx, config) {
     'When the user uploads an English worksheet/word-list image WITH underlined words, read the image, extract every underlined English word (base form only), and call vocab_import once with the words comma-separated. When the same image also contains exam high-frequency words that are not underlined, pass them in the same call as `extra` (base form, comma-separated; `:out` for words outside the target exam) — never invent words that are not in the image. Never repeat or store the image; the plugin keeps only the word list. If you can tell which underlined words are high-frequency in the target exam, pass exam-frequency hints in `frequency` (e.g. `abandon:high, benefit:low`) — the daily new words are asked high-frequency-first, so these hints decide the order.',
     'When the user uploads a plain article / reading-passage / news image with NO underlines, call vocab_import_article instead: pick the words in the text that are HIGH-FREQUENCY IN REAL EXAMS for the target level (default CET-4; 高考/四级/六级/考研 when the user says so — pass exam: gaokao|cet4|cet6|kaoyan). Do NOT pick a word merely because it repeats in this article, and never pass every word. Skip proper nouns and rare/literary words (or mark them :out), mark core high-frequency items :high. The plugin filters basic words, caps the batch, and does not start the loop.',
     'When the user pastes an article as text, extract its exam-high-frequency words the same way and call vocab_import_article; a plain word list still goes to vocab_import.',
+    'Always pass `examples` with vocab_import / vocab_import_article: a JSON object mapping every word you import to ONE natural sentence that contains it. Use the sentence in the image/article when the word appears in one, keeping its wording; if no sentence is visible, or two words would share the same sentence, write a fresh natural sentence for that word (base form when possible). Never reuse an existing example from the library. Example: {"abandon":"He decided to abandon the plan."}. The plugin rejects duplicates and sentences that do not contain the word; if a tool result lists `exampleNeeded` words, call vocab_examples with fresh sentences for them before asking the first question. When the user asks for another example ("补例句" / "加个例句"), call vocab_examples for that word with a new sentence.',
     'When the user asks to start/continue vocabulary review, call vocab_start instead of inventing words.',
     'When the user asks to rank the waiting new words by exam frequency (e.g. 「按考试频率排一下新词」「标一下高频词」), call vocab_tag_frequency, reply with exactly the FREQ line it asks for, and tell the user how many words were tagged.',
   ].join('\n')
@@ -2243,10 +2638,10 @@ export function apply(ctx, config) {
   const REVIEW_PROTOCOL = [
     '[Vocabulary review is ACTIVE]',
     'Output protocol — follow it strictly, with no explanations, encouragement, tables, or extra lines:',
-    '1. The injected context lists QUEUE (its first word is the current question) and DUE. Ask one word per turn, exactly one line: `Q: {word}`. Always use the FIRST word of QUEUE.',
-    '2. When the user replies to your `Q:` line with an answer, judge it and reply with exactly one line, choosing exactly one of three gradings: `✅ {word} = {meaning}` (correct), `🤔 {word} = {meaning}` (right, but the user hedged/asked back/only gave part of the meaning), `❌ {word} = {meaning}` (wrong, "不知道", or no answer). Keep the meaning short (Chinese is fine). Never add anything after that line.',
-    '2a. When the user typed a short answer, the plugin re-checks every ✅ against the meaning it stored; a different meaning is scheduled as wrong even if you accepted it. Grade strictly, do not be encouraging.',
-    '3. The plugin then sends the continuation "继续复习" automatically. On that continuation your next message must be the next question `Q: {word}` — it is not an answer to grade.',
+    '1. The injected context lists QUEUE, MODE and QUESTION_LINE for the first word. When it is your turn to ask, print the injected QUESTION_LINE exactly and nothing else: in meaning mode it is `Q: {word}` followed by zero or more `例: {sentence}` lines copied verbatim from the context; in spelling mode it is `Q: [拼写] {Chinese meaning}`. Never rewrite or invent an example sentence.',
+    '2. When the user replies, judge it and reply with exactly one line, choosing exactly one of three gradings: `✅ {word} = {meaning}` (correct), `🤔 {word} = {meaning}` (right, but the user hedged/asked back/only gave part of the meaning), `❌ {word} = {meaning}` (wrong, "不知道", or no answer). In spelling mode the user typed the English word for the shown Chinese meaning: use ✅ only if the spelling is exact, otherwise ❌. Keep the meaning short (Chinese is fine). Never add anything after that line.',
+    '2a. In meaning mode the plugin re-checks every ✅ against the stored meaning; a different meaning is scheduled as wrong even if you accepted it. In spelling mode the plugin compares the typed English with the expected spelling itself (case, surrounding quotes and final punctuation are free) and overrides your grade. Grade strictly, do not be encouraging.',
+    '3. The plugin then sends the continuation "继续复习" automatically. On that continuation your next message must be the next question: print the injected QUESTION_LINE exactly, using the MODE shown. Do not add any other lines.',
     '4. The plugin records and schedules everything. Never calculate due words, error counts, quota, or scheduling yourself; use only the injected QUEUE.',
     '5. If the user asks to stop, call vocab_stop. Stop is handled by the plugin, not by you.',
   ].join('\n')
@@ -2256,9 +2651,9 @@ export function apply(ctx, config) {
   const QQ_REVIEW_PROTOCOL = [
     '[Vocabulary review is ACTIVE — QQ channel]',
     'The plugin sends every `Q: {word}` line to QQ directly. Follow this strictly:',
-    '1. Never print a `Q:` line on your own — except when a tool result explicitly says "Ask only the first word now: Q: {word}". In that single case reply with exactly that one line.',
-    '2. A user message that starts with `[QQ]` is the user answering the pending word — the injected PENDING/QUEUE-first word. Judge it and reply with exactly one line, choosing exactly one of three gradings: `✅ {word} = {meaning}` (correct), `🤔 {word} = {meaning}` (right, but the user hedged/asked back/only gave part of the meaning), `❌ {word} = {meaning}` (wrong, "不知道", or no answer). Keep the meaning short (Chinese is fine). The QQ bot relays this line to the user — add nothing else.',
-    '2a. When the user typed a short answer, the plugin re-checks every ✅ against the meaning it stored; a different meaning is scheduled as wrong even if you accepted it. Grade strictly, do not be encouraging.',
+    '1. Never print a `Q:` or `例:` line on your own — except when a tool result explicitly gives the exact question lines to print. In that case reply with those lines only. The plugin normally pushes questions itself.',
+    '2. A user message that starts with `[QQ]` is the user answering the pending word — the injected PENDING/QUEUE-first word. Judge it and reply with exactly one line, choosing exactly one of three gradings: `✅ {word} = {meaning}` (correct), `🤔 {word} = {meaning}` (right, but the user hedged/asked back/only gave part of the meaning), `❌ {word} = {meaning}` (wrong, "不知道", or no answer). In spelling mode (MODE: spelling) the question showed only the Chinese meaning and the reply should be the English word: use ✅ only if the spelling is exact, otherwise ❌. Keep the meaning short (Chinese is fine). The QQ bot relays this line to the user — add nothing else.',
+    '2a. In meaning mode the plugin re-checks every ✅ against the meaning it stored; in spelling mode it compares the typed English with the expected spelling itself and overrides your grade. Grade strictly, do not be encouraging.',
     '3. If that message is clearly not an answer (e.g. 开始/继续/停止/统计 or a pasted word list), use the matching tool instead: vocab_start, vocab_stop, vocab_stats, vocab_import.',
     '4. The plugin records answers and schedules the next question; never calculate due words, quota, or timing yourself. The next `Q:` line arrives from the plugin.',
     '5. Keep replies to QQ short: one line unless a tool result asks otherwise.',
@@ -2291,8 +2686,10 @@ export function apply(ctx, config) {
     const due = dueNowList(now).length
     const wrong = entries().filter((word) => word.errors > 0).length
     const lines = [`QUEUE: ${state.queue.join(', ')}`, `DUE: ${due} due now · ${wrong} wrong · ${entries().length} words`]
+    const head = state.words[state.queue[0]]
+    lines.push(`MODE: ${head ? activeMode(head) : 'meaning'}`)
+    lines.push(`QUESTION_LINE:\n${head ? questionLine(head) : '(none)'}`)
     if (qqMode()) {
-      const head = state.words[state.queue[0]]
       lines.push(`PENDING: ${head ? head.word : ''}`)
     }
     return lines.join('\n')
@@ -2435,7 +2832,14 @@ export function apply(ctx, config) {
       if (!grade) continue
       const key = normalizeWord(grade.word)
       if (!state.words[key]) continue
-      if (gradeAnswer(key, grade.verdict, grade.meaning, sessionId)) recorded = true
+      // One assistant message grades at most one question, and it must be the
+      // one currently pending. This is what stops a repeated/late grade line
+      // from advancing the same word twice.
+      if (state.pendingWord !== key) continue
+      if (gradeAnswer(key, grade.verdict, grade.meaning, sessionId)) {
+        recorded = true
+        break
+      }
     }
     if (!recorded) return
     // The next `Q:` line usually comes from the plugin, but a model replying
@@ -2485,11 +2889,42 @@ export function apply(ctx, config) {
     },
   }
 
+  /** What the model should do about example sentences after an import. */
+  function exampleAdvice(result) {
+    const parts = []
+    if (result.exampleAdded > 0) parts.push(`Recorded ${result.exampleAdded} unique example sentence(s).`)
+    if (Array.isArray(result.exampleRejected) && result.exampleRejected.length > 0) {
+      const sample = result.exampleRejected
+        .slice(0, 6)
+        .map((item) => `${item.word}: ${item.reason}`)
+        .join('; ')
+      parts.push(`Rejected ${result.exampleRejected.length} example(s) (${sample}${result.exampleRejected.length > 6 ? '…' : ''}); write a fresh sentence for each rejected word that still has no example.`)
+    }
+    if (Array.isArray(result.exampleNeeded) && result.exampleNeeded.length > 0) {
+      parts.push(`No unique example yet for: ${result.exampleNeeded.join(', ')}. Write a fresh, natural sentence for each (it must contain the word and must not duplicate any sentence already in the library), then call vocab_examples with {"examples":{...}} to attach them.`)
+    }
+    return parts.join(' ')
+  }
+
+  /**
+   * The first question after a tool call. On QQ the plugin must push it itself
+   * (the model's Q lines are stripped by the bridge), so do that here and tell
+   * the model not to repeat it. On the web the model prints the exact lines.
+   */
+  function questionHandoff(word) {
+    if (!word) return ''
+    if (qqMode() && qqCanPush()) {
+      qqPushText(questionLine(word))
+      return 'The first question has been pushed to QQ by the plugin. Do NOT print any Q: or 例: line; the plugin sends the next question itself.'
+    }
+    return askFirstInstruction(word)
+  }
+
   ctx.effect(
     () => ctx.tools.register({
       name: 'vocab_import',
       description:
-        'Import the underlined English words from the worksheet image the user just uploaded, or a word list they typed. Pass base-form words only, comma-separated. When the same image also contains exam high-frequency words that are not underlined, pass them in the optional `extra` field (base form; append :out to words outside the target exam). The plugin stores only the clean word list, never the image. Starts a review session and returns the queue (or the daily-quota stop message).',
+        'Import the underlined English words from the worksheet image the user just uploaded, or a word list they typed. Pass base-form words only, comma-separated. Always pass `examples`: a JSON object mapping each imported word to one natural sentence containing it — the sentence from the image when available, otherwise a fresh sentence. If two words would share one sentence, keep it for one and write a new sentence for the other; never reuse an example already in the library. When the same image also contains exam high-frequency words that are not underlined, pass them in `extra` (base form; append :out to words outside the target exam). The plugin stores only the word list and sentences, never the image. Starts a review session and returns the queue (or the daily-quota stop message).',
       parameters: {
         type: 'object',
         properties: {
@@ -2506,6 +2941,11 @@ export function apply(ctx, config) {
             type: 'string',
             description: 'Optional: exam high-frequency words visible in the same worksheet image but not underlined (base form, comma-separated; :out for words outside the target exam). Basic words and duplicates are filtered by the plugin.',
           },
+          examples: {
+            type: 'object',
+            additionalProperties: { type: 'string' },
+            description: 'One sentence per word, a JSON object mapping each word to a sentence containing it, e.g. {"abandon":"He decided to abandon the plan.","cautious":"Be cautious when you cross the road."}. Use the source sentence when present; otherwise write a fresh natural sentence. Do not reuse a sentence for two words or an example already in the library.',
+          },
         },
         required: ['words'],
         additionalProperties: false,
@@ -2515,7 +2955,9 @@ export function apply(ctx, config) {
         const raw = [args && args.words ? args.words : '', args && args.frequency ? args.frequency : ''].filter(Boolean).join(',')
         const result = importWords(raw, sessionIdOfAgent(exec && exec.agent), {
           extras: args && typeof args.extra === 'string' ? args.extra : '',
+          examples: args && args.examples,
         })
+        const examplesNote = result.ok ? exampleAdvice(result) : ''
         const extraNote =
           result.extras && result.extras.length > 0
             ? ` Also added ${result.extras.length} exam high-frequency word(s) from the same image: ${result.extras.join(', ')}.`
@@ -2523,11 +2965,26 @@ export function apply(ctx, config) {
         if (!result.ok) {
           return { ok: false, message: 'No valid English words were found. Ask the user for a clearer worksheet image.', words: [], queue: [] }
         }
+        if (result.noNew) {
+          return {
+            ok: true,
+            noNew: true,
+            blocked: false,
+            message: `All ${result.words.length} supplied word(s) are already in the library; nothing new was added and the current review queue/schedule is unchanged.${extraNote} ${examplesNote} Do not start a review or print a Q: line.`,
+            words: result.words,
+            extras: result.extras,
+            queue: result.queue,
+            existing: result.existing,
+            exampleAdded: result.exampleAdded,
+            exampleNeeded: result.exampleNeeded,
+            exampleRejected: result.exampleRejected,
+          }
+        }
         if (result.qqPending) {
           return {
             ok: true,
             qqPending: true,
-            message: `Imported ${result.words.length} word(s) from the QQ image; the review is NOT started.${extraNote} Do NOT output any Q: line. Reply with one short line and tell the user to send 「开始背单词」 in QQ when they are ready. QUEUE: ${result.queue.join(', ') || '(empty)'}`,
+            message: `Imported ${result.words.length} word(s) from the QQ image; the review is NOT started.${extraNote} ${examplesNote} Do NOT output any Q: line. Reply with one short line and tell the user to send 「开始背单词」 in QQ when they are ready. QUEUE: ${result.queue.join(', ') || '(empty)'}`,
             words: result.words,
             extras: result.extras,
             queue: result.queue,
@@ -2537,7 +2994,7 @@ export function apply(ctx, config) {
           return {
             ok: true,
             blocked: true,
-            message: `${result.quota && result.quota.message ? result.quota.message : '今日已达上限'}. Imported ${result.words.length} words.${extraNote} The queue is kept for the next review day.`,
+            message: `${result.quota && result.quota.message ? result.quota.message : '今日已达上限'}. Imported ${result.words.length} words.${extraNote} ${examplesNote} The queue is kept for the next review day.`,
             words: result.words,
             extras: result.extras,
             queue: result.queue,
@@ -2547,18 +3004,34 @@ export function apply(ctx, config) {
           return {
             ok: true,
             deferred: true,
-            message: `Imported ${result.words.length} words.${extraNote} The review routes to the selected conversation; open the Vocabulary review panel and press Start (or call vocab_start there) to ask the first question.`,
+            message: `Imported ${result.words.length} words.${extraNote} ${examplesNote} The review routes to the selected conversation; open the Vocabulary review panel and press Start (or call vocab_start there) to ask the first question.`,
             words: result.words,
             extras: result.extras,
             queue: result.queue,
           }
         }
+        const firstWord = state.words[result.first] || state.words[state.queue[0]]
+        let handoff
+        if (Array.isArray(result.exampleNeeded) && result.exampleNeeded.length > 0) {
+          if (qqMode() && qqCanPush()) {
+            qqPushText(questionLine(firstWord))
+            handoff = 'The first question has been pushed to QQ by the plugin. Do NOT print any Q: or 例: line. You may call vocab_examples now to fill the missing examples, then grade the user\'s answer normally.'
+          } else {
+            handoff = `First call vocab_examples with fresh sentences for the exampleNeeded words, then ask only the first question now:\n${questionLine(firstWord)}`
+          }
+        } else {
+          handoff = questionHandoff(firstWord)
+        }
         return {
           ok: true,
-          message: `Imported ${result.words.length} words.${extraNote} QUEUE: ${result.queue.join(', ')}. Ask only the first word now: Q: ${result.first}`,
+          blocked: false,
+          message: `Imported ${result.words.length} words.${extraNote} ${examplesNote} QUEUE: ${result.queue.join(', ')}. ${handoff}`,
           words: result.words,
           extras: result.extras,
           queue: result.queue,
+          exampleAdded: result.exampleAdded,
+          exampleNeeded: result.exampleNeeded,
+          exampleRejected: result.exampleRejected,
         }
       },
     }),
@@ -2572,7 +3045,7 @@ export function apply(ctx, config) {
     () => ctx.tools.register({
       name: 'vocab_import_article',
       description:
-        'Add the EXAM-HIGH-FREQUENCY words that occur in a plain article / reading-passage / news image (NO underlines) to the vocabulary ledger. Read the image and pass comma-separated base-form words that are high-frequency in the target exam (gaokao / CET-4 / CET-6 / kaoyan, default from the plugin config) — words a candidate is likely to meet again, NOT words that merely repeat in this article. Skip proper nouns, rare/literary words and basic everyday words; append :high to core high-frequency items and :out to words you considered but rejected as out of scope. The plugin also drops its built-in basic words, removes :out/rare words, deduplicates, caps the batch at articleMaxWords, and does NOT start a review loop — reply with the picked list briefly, then let the user press Start (or say 开始背单词). Never repeat or store the image.',
+        'Add the EXAM-HIGH-FREQUENCY words that occur in a plain article / reading-passage / news image (NO underlines) to the vocabulary ledger. Read the image and pass comma-separated base-form words that are high-frequency in the target exam (gaokao / CET-4 / CET-6 / kaoyan, default from the plugin config) — words a candidate is likely to meet again, NOT words that merely repeat in this article. Skip proper nouns, rare/literary words and basic everyday words; append :high to core high-frequency items and :out to words you considered but rejected as out of scope. Always pass `examples`: a JSON object mapping each picked word to a unique natural sentence containing it — use the article sentence when available; if two picked words share one sentence, keep it for one and write a fresh sentence for the other; if no sentence is visible, write one. Never reuse an example already in the library. The plugin drops its built-in basic words, removes :out/rare words, deduplicates, rejects duplicate examples, caps the batch at articleMaxWords, and does NOT start a review loop — reply with the picked list briefly, then let the user press Start (or say 开始背单词). Never repeat or store the image.',
       parameters: {
         type: 'object',
         properties: {
@@ -2588,6 +3061,11 @@ export function apply(ctx, config) {
             type: 'string',
             description: 'Target exam level: "gaokao" | "cet4" | "cet6" | "kaoyan" | "any". Defaults to the plugin examLevel (CET-4).',
           },
+          examples: {
+            type: 'object',
+            additionalProperties: { type: 'string' },
+            description: 'One unique sentence per picked word, a JSON object mapping each word to a sentence containing it. Use the article sentence when available; otherwise (or when two words share a sentence) write a fresh natural sentence. Never reuse an example already in the library.',
+          },
         },
         required: ['words'],
         additionalProperties: false,
@@ -2596,7 +3074,11 @@ export function apply(ctx, config) {
       async execute(args, exec) {
         const raw = [args && args.words ? args.words : '', args && args.frequency ? args.frequency : ''].filter(Boolean).join(',')
         const examLevel = normalizeExamLevel(args && args.exam, cfg.examLevel)
-        const result = importWords(raw, sessionIdOfAgent(exec && exec.agent), { article: true, examLevel })
+        const result = importWords(raw, sessionIdOfAgent(exec && exec.agent), {
+          article: true,
+          examLevel,
+          examples: args && args.examples,
+        })
         if (!result.ok) {
           return {
             ok: false,
@@ -2628,6 +3110,13 @@ export function apply(ctx, config) {
         if (result.existing.length > 0 && result.added.length > 0) {
           lines.push(`Already known: ${result.existing.slice(0, 10).join(', ')}.`)
         }
+        const examplesNote = exampleAdvice(result)
+        if (examplesNote) {
+          lines.push(examplesNote)
+          if (Array.isArray(result.exampleNeeded) && result.exampleNeeded.length > 0) {
+            lines.push('Call vocab_examples now with a fresh sentence for each missing word, then reply with the picked list.')
+          }
+        }
         lines.push(
           result.qqPending
             ? `The review is NOT running and must not start now. Reply with the picked list in one or two short lines, then tell the user to send 「开始背单词」 in QQ when they want to start. QUEUE: ${result.queue.join(', ') || '(empty)'}`
@@ -2644,10 +3133,102 @@ export function apply(ctx, config) {
           existing: result.existing,
           examLevel,
           queue: result.queue,
+          exampleAdded: result.exampleAdded,
+          exampleNeeded: result.exampleNeeded,
+          exampleRejected: result.exampleRejected,
         }
       },
     }),
     `${PLUGIN}: vocab_import_article tool`,
+  )
+
+  ctx.effect(
+    () => ctx.tools.register({
+      name: 'vocab_examples',
+      description:
+        'Example-sentence pass. Call with NO `examples` to list the words that still have no example sentence. Then call again with `examples`: a JSON object mapping each of those words (or any word the user wants another example for) to ONE fresh, natural sentence that contains it. New sentences are appended (up to the per-word limit); a sentence already used by any word is rejected, so always write a new sentence when the result reports a duplicate. Use this to repair `exampleNeeded` after an import, when the user says 「补例句」/「加个例句」, or to let the model write a sentence for a word that came from a bare word list.',
+      parameters: {
+        type: 'object',
+        properties: {
+          examples: {
+            type: 'object',
+            additionalProperties: { type: 'string' },
+            description: 'Optional JSON object mapping words to new sentences, e.g. {"abandon":"They had to abandon the car in the snow."}. Omit it to get the list of words with no example yet.',
+          },
+        },
+        additionalProperties: false,
+      },
+      output: toolOutput,
+      async execute(args) {
+        const map = parseExamplesInput(args && args.examples)
+        if (map.size === 0) {
+          const missing = entries()
+            .filter((word) => wordExamples(word).length === 0)
+            .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
+            .slice(0, 50)
+          if (missing.length === 0) {
+            return {
+              ok: true,
+              message: 'Every word already has at least one example sentence. To add another example, call vocab_examples with examples: {"word":"fresh sentence"}.',
+              words: [],
+            }
+          }
+          return {
+            ok: true,
+            message: `${missing.length} word(s) have no example sentence yet: ${missing.map((word) => word.word).join(', ')}. Write one fresh, natural English sentence for each (it must contain the word; base form when possible; it must not duplicate any existing example), then call vocab_examples with {"examples":{...}}.`,
+            words: missing.map((word) => word.word),
+          }
+        }
+        const owners = exampleOwners()
+        const added = []
+        const rejected = []
+        const unknown = []
+        let existing = 0
+        for (const [wordKey, sentences] of map) {
+          const word = state.words[wordKey]
+          if (!word) {
+            unknown.push(wordKey)
+            continue
+          }
+          for (const sentence of sentences) {
+            const outcome = attachExample(word, sentence, 'example-tool', owners)
+            if (outcome.status === 'added') added.push({ word: wordKey, sentence })
+            else if (outcome.status === 'existing') existing += 1
+            else if (outcome.status === 'duplicate') rejected.push({ word: wordKey, sentence, reason: 'duplicate', owner: outcome.owner })
+            else if (outcome.status === 'no-word') rejected.push({ word: wordKey, sentence, reason: 'missing-word' })
+            else if (outcome.status === 'full') rejected.push({ word: wordKey, sentence, reason: 'limit' })
+          }
+        }
+        const parts = []
+        if (added.length > 0) parts.push(`Attached ${added.length} new example sentence(s) to ${new Set(added.map((item) => item.word)).size} word(s).`)
+        else parts.push('No new example sentence was attached.')
+        if (existing > 0) parts.push(`${existing} sentence(s) were already attached to that word.`)
+        if (rejected.length > 0) {
+          const why = (item) =>
+            item.reason === 'duplicate'
+              ? `already used for ${item.owner}`
+              : item.reason === 'missing-word'
+                ? 'it does not contain the word'
+                : 'the word already has the maximum number of examples'
+          parts.push(`Rejected ${rejected.length} sentence(s): ${rejected.slice(0, 6).map((item) => `${item.word} (${why(item)})`).join('; ')}${rejected.length > 6 ? '…' : ''}.`)
+          parts.push(`Write a fresh, natural sentence for each rejected word that uses the word and duplicates nothing, then call vocab_examples again: ${[...new Set(rejected.map((item) => item.word))].join(', ')}.`)
+        }
+        if (unknown.length > 0) parts.push(`Not in the library (ignored): ${[...new Set(unknown)].join(', ')}.`)
+        if (added.length > 0) {
+          markTick()
+          saveLedger()
+          ctx.logger?.info?.(`${PLUGIN}: [examples] added ${added.length} unique example(s)`)
+        }
+        return {
+          ok: added.length > 0,
+          message: parts.join(' '),
+          added: added.map((item) => item.word),
+          rejected: rejected.map((item) => ({ word: item.word, reason: item.reason })),
+          unknown: [...new Set(unknown)],
+        }
+      },
+    }),
+    `${PLUGIN}: vocab_examples tool`,
   )
 
   ctx.effect(
@@ -2680,7 +3261,7 @@ export function apply(ctx, config) {
         }
         return {
           ok: true,
-          message: `Review running. QUEUE: ${result.queue.join(', ')}. Ask only the first word now: Q: ${result.word.word}`,
+          message: `Review running. QUEUE: ${result.queue.join(', ')}. ${questionHandoff(result.word)}`,
           queue: result.queue,
         }
       },
@@ -2705,7 +3286,7 @@ export function apply(ctx, config) {
   ctx.effect(
     () => ctx.tools.register({
       name: 'vocab_stats',
-      description: 'Read a compact vocabulary review summary: due count, wrong-word count, fuzzy-word count, total words, current queue, loop state, and daily quota counters.',
+      description: 'Read a compact vocabulary review summary: due count, wrong-word count, fuzzy-word count, total words, current queue, loop state, daily quota counters, example-sentence coverage and how many words are ready for the spelling stage.',
       parameters: { type: 'object', properties: {}, additionalProperties: false },
       output: toolOutput,
       async execute() {
@@ -2715,9 +3296,12 @@ export function apply(ctx, config) {
           : summary.nextDueAt
             ? ` · next due ${clockText(summary.nextDueAt)}`
             : ''
+        const examplesMissing = summary.examplesMissing > 0
+          ? ` · ${summary.examplesMissing} without example (${(summary.examplesMissingWords || []).slice(0, 12).join(', ')}${summary.examplesMissing > 12 ? '…' : ''})`
+          : ''
         return {
           ok: true,
-          message: `DUE: ${summary.dueNow} due now · ${summary.wrongCount} wrong · ${summary.fuzzyCount} fuzzy · ${summary.total} words · loop ${summary.loop}${next} · today ${summary.counters.total} questions. QUEUE: ${summary.queue.join(', ') || '(empty)'}`,
+          message: `DUE: ${summary.dueNow} due now · ${summary.wrongCount} wrong · ${summary.fuzzyCount} fuzzy · ${summary.total} words · loop ${summary.loop}${next} · today ${summary.counters.total} questions (${summary.counters.spelling || 0} spelling) · examples ${summary.examplesCount}${examplesMissing} · spelling stage: ${summary.spellingReady} ready. QUEUE: ${summary.queue.join(', ') || '(empty)'}`,
           ...summary,
         }
       },
@@ -2777,7 +3361,7 @@ export function apply(ctx, config) {
         const head = state.words[state.queue[0]]
         return {
           ok: true,
-          message: `Wrong-words review started for ${result.available} word(s). Ask only the first word now: Q: ${head ? head.word : ''}`,
+          message: `Wrong-words review started for ${result.available} word(s). ${questionHandoff(head)}`,
           queue: result.queue,
         }
       },
@@ -2904,7 +3488,7 @@ export function apply(ctx, config) {
     const wrongCount = due.filter((word) => word.tier === 'wrong').length
     const fuzzyCount = due.filter((word) => word.tier === 'fuzzy').length
     if (head) {
-      qqPushText(`⏰ 有 ${due.length} 个复习词到期（错 ${wrongCount} · 存疑 ${fuzzyCount}）。开始复习，第一题：Q: ${head.word}`)
+      qqPushText(`⏰ 有 ${due.length} 个复习词到期（错 ${wrongCount} · 存疑 ${fuzzyCount}）。开始复习，第一题：\n${questionLine(head)}`)
     }
     ctx.logger?.info?.(`${PLUGIN}: [qq] due push #${state.duePushCount} today (${due.length} due reviews)`)
   }
@@ -2924,7 +3508,8 @@ export function apply(ctx, config) {
   function weeklyPeriodStats() {
     const days = []
     const history = Array.isArray(state.history) ? state.history : []
-    for (const day of history.slice(-7)) {
+    // History holds completed days only; together with today this makes seven.
+    for (const day of history.slice(-6)) {
       days.push({ date: day.date, asked: day.asked || 0, errors: day.errors || 0, fuzzy: day.fuzzy || 0 })
     }
     days.push({
@@ -2942,20 +3527,23 @@ export function apply(ctx, config) {
 
   function weeklyCandidates() {
     const all = entries()
-    const fresh = all
+    const freshWords = all
       .filter((word) => isNewWord(word))
       .sort((a, b) => {
         const weight = (word) => (word.freq === 'high' ? 2 : word.source === 'exam' ? 1 : 0)
         return weight(b) - weight(a) || a.createdAt - b.createdAt
       })
       .slice(0, 30)
-      .map((word) => word.word)
-    const weak = all
+    const weakWords = all
       .filter((word) => word.errors > 0 || word.fuzzy > 0)
       .sort((a, b) => b.errors - a.errors || b.fuzzy - a.fuzzy || (b.lastErrorAt || 0) - (a.lastErrorAt || 0))
       .slice(0, 25)
-      .map((word) => `${word.word}${word.meaning ? `(${word.meaning})` : ''}`)
-    return { fresh, weak }
+    return {
+      fresh: freshWords.map((word) => word.word),
+      weak: weakWords.map((word) => `${word.word}${word.meaning ? `(${word.meaning})` : ''}`),
+      freshKeys: new Set(freshWords.map((word) => word.word)),
+      weakKeys: new Set(weakWords.map((word) => word.word)),
+    }
   }
 
   function weeklyDigest() {
@@ -3029,10 +3617,14 @@ export function apply(ctx, config) {
 
   function applyWeeklyReport(parsed, sessionId) {
     const now = Date.now()
+    // Only words the digest actually offered are accepted: FOCUS must still be
+    // a waiting new word, IMPORTANT must still be one of the offered weak words.
+    const { freshKeys, weakKeys } = weeklyCandidates()
     const focus = []
     for (const key of parsed.focus) {
       const word = state.words[key]
       if (!word) continue
+      if (!freshKeys.has(key)) continue
       word.priority = true
       word.priorityUntil = now + cfg.priorityDays * 86400_000
       focus.push(key)
@@ -3042,6 +3634,7 @@ export function apply(ctx, config) {
     for (const key of parsed.important) {
       const word = state.words[key]
       if (!word) continue
+      if (!weakKeys.has(key)) continue
       // Only words that actually failed or were doubtful can be "important".
       if (!(word.errors > 0 || word.fuzzy > 0)) continue
       word.important = true
@@ -3085,6 +3678,7 @@ export function apply(ctx, config) {
     const now = Date.now()
     state.weekly.pendingAt = now
     state.weekly.pendingSessionId = target
+    state.weekly.lastAttemptAt = now
     saveLedger()
     const token = ++weeklyPromptToken
     void Promise.resolve()
@@ -3113,6 +3707,9 @@ export function apply(ctx, config) {
 
   function weeklyDue(now = Date.now()) {
     if (state.weekly.lastAt && now - state.weekly.lastAt < WEEKLY_INTERVAL_MS) return false
+    // A timed-out or failed attempt also waits for next week. Without this, the
+    // 15-minute pending timeout made the very next one-minute tick ask again.
+    if (state.weekly.lastAttemptAt && now - state.weekly.lastAttemptAt < WEEKLY_INTERVAL_MS) return false
     if (!state.weekly.lastAt) {
       const all = entries()
       if (all.length === 0) return false
@@ -3298,6 +3895,7 @@ export function apply(ctx, config) {
       .map((word) => ({
         word: word.word,
         meaning: word.meaning,
+        example: wordExamples(word)[0] || '',
         errors: word.errors,
         lastErrorAt: word.lastErrorAt,
       }))
@@ -3310,6 +3908,7 @@ export function apply(ctx, config) {
       .map((word) => ({
         word: word.word,
         meaning: word.meaning,
+        example: wordExamples(word)[0] || '',
         errors: word.errors,
         fuzzy: word.fuzzy,
         stage: word.stage,
@@ -3327,6 +3926,18 @@ export function apply(ctx, config) {
       const tier = isNewWord(word) ? 'new' : word.tier === 'wrong' || word.tier === 'fuzzy' ? word.tier : 'ok'
       tiers[tier] += 1
     }
+    const exampleCount = all.reduce((sum, word) => sum + wordExamples(word).length, 0)
+    const exampleMissingWords = all
+      .filter((word) => wordExamples(word).length === 0)
+      .map((word) => word.word)
+    const spellingStats = all.reduce(
+      (acc, word) => {
+        acc.correct += Number.isFinite(word.spellingCorrect) ? word.spellingCorrect : 0
+        acc.wrong += Number.isFinite(word.spellingWrong) ? word.spellingWrong : 0
+        return acc
+      },
+      { correct: 0, wrong: 0 },
+    )
     return {
       loop: state.loop,
       idleReason: state.idleReason,
@@ -3347,6 +3958,13 @@ export function apply(ctx, config) {
       wrongCount: wrong.length,
       fuzzyCount: all.filter((word) => word.fuzzy > 0).length,
       total: all.length,
+      examplesCount: exampleCount,
+      examplesMissing: exampleMissingWords.length,
+      examplesMissingWords: exampleMissingWords.slice(0, 50),
+      spellingReady: all.filter((word) => questionMode(word) === 'spelling').length,
+      spellingAfterCorrect: cfg.spellingAfterCorrect,
+      spellingCorrect: spellingStats.correct,
+      spellingWrong: spellingStats.wrong,
       recentErrors,
       weakWords,
       verifyAnswers: cfg.verifyAnswers,
@@ -3370,6 +3988,8 @@ export function apply(ctx, config) {
         retryDelayMinutes: cfg.retryDelayMinutes,
         newWordsPerBatch: cfg.newWordsPerBatch,
         maxRepsPerDay: cfg.maxRepsPerDay,
+        spellingAfterCorrect: cfg.spellingAfterCorrect,
+        maxExamplesPerWord: cfg.maxExamplesPerWord,
         qqDuePushCooldownMinutes: cfg.qqDuePushCooldownMinutes,
         qqDuePushMaxPerDay: cfg.qqDuePushMaxPerDay,
         lapses: all.reduce((sum, word) => sum + (word.lapses || 0), 0),
@@ -3507,6 +4127,7 @@ export function apply(ctx, config) {
     if (wasPending && op !== 'forget') {
       state.pendingWord = null
       state.pendingCounted = false
+      state.pendingMode = null
     }
     markTick()
     saveLedger()
@@ -3530,6 +4151,8 @@ export function apply(ctx, config) {
       word.ease = 1
       word.errors = 0
       word.fuzzy = 0
+      word.spellingCorrect = 0
+      word.spellingWrong = 0
       word.correct = 0
       word.lapses = 0
       word.reps = 0
@@ -3551,9 +4174,13 @@ export function apply(ctx, config) {
     state.queue = []
     state.pendingWord = null
     state.pendingCounted = false
+    state.pendingMode = null
     state.lastConflict = null
     state.conflicts = []
     state.dailyCounters = freshCounters()
+    state.phase = 'new'
+    state.wrongPass = { date: todayKey(), asked: [] }
+    state.freqTag = null
     state.loop = 'stopped'
     state.idleReason = null
     state.focus = null
@@ -3589,7 +4216,7 @@ export function apply(ctx, config) {
   }
 
   function exportCsv(scope) {
-    const rows = [['word', 'meaning', 'errors', 'fuzzy', 'stage', 'ease', 'correct', 'due_at', 'last_result_at']]
+    const rows = [['word', 'meaning', 'errors', 'fuzzy', 'stage', 'ease', 'correct', 'due_at', 'last_result_at', 'examples', 'spelling_correct', 'spelling_wrong']]
     for (const word of exportRows(scope)) {
       rows.push([
         word.word,
@@ -3601,6 +4228,9 @@ export function apply(ctx, config) {
         word.correct,
         stampText(word.dueAt),
         stampText(word.lastResultAt),
+        wordExamples(word).join(' | '),
+        word.spellingCorrect || 0,
+        word.spellingWrong || 0,
       ])
     }
     // BOM so Excel opens the Chinese meanings as UTF-8 instead of mojibake.
@@ -3612,6 +4242,7 @@ export function apply(ctx, config) {
       word: word.word,
       meaning: word.meaning,
       meanings: Array.isArray(word.meanings) ? word.meanings : [],
+      examples: wordExamples(word),
       errors: word.errors,
       fuzzy: word.fuzzy,
       correct: word.correct,
@@ -3619,6 +4250,9 @@ export function apply(ctx, config) {
       ease: word.ease,
       freq: word.freq,
       source: word.source,
+      spellingReady: questionMode(word) === 'spelling',
+      spellingCorrect: word.spellingCorrect || 0,
+      spellingWrong: word.spellingWrong || 0,
       dueAt: Number.isFinite(word.dueAt) ? new Date(word.dueAt).toISOString() : null,
       lastResultAt: Number.isFinite(word.lastResultAt) ? new Date(word.lastResultAt).toISOString() : null,
       createdAt: Number.isFinite(word.createdAt) ? new Date(word.createdAt).toISOString() : null,
@@ -3629,7 +4263,13 @@ export function apply(ctx, config) {
   // Anki "notes in plain text": front \t back \t tags. Import with a tab
   // separator; the tag groups everything the plugin exported.
   function exportAnki(scope) {
-    const lines = exportRows(scope).map((word) => `${word.word}\t${word.meaning || word.word}\tdsh-vocab`)
+    const escapeHtml = (value) =>
+      String(value || '').replace(/&/gu, '&amp;').replace(/</gu, '&lt;').replace(/>/gu, '&gt;')
+    const lines = exportRows(scope).map((word) => {
+      const example = wordExamples(word)[0]
+      const back = `${escapeHtml(word.meaning || word.word)}${example ? `<br><i>例: ${escapeHtml(example)}</i>` : ''}`
+      return `${word.word}\t${back}\tdsh-vocab`
+    })
     return `${lines.join('\n')}\n`
   }
 

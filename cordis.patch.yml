@@ -41,6 +41,17 @@
 # maxRepsPerDay: hard ceiling per word per day; after it the word waits for the
 # next morning instead of being drilled again.
 #
+# spellingAfterCorrect (v3.0.0): after this many consecutive correct answers a
+# word leaves Chinese-meaning recall and is asked in spelling mode — the question
+# is only the Chinese meaning (`Q: [拼写] 中文`), and the user types the English
+# word. The plugin compares the spelling itself (case/quotes/final punctuation
+# ignored); a misspelling is a mistake even when the model accepts it and puts
+# the word back on the wrong track. 0 disables the spelling stage.
+#
+# maxExamplesPerWord: how many unique example sentences each word keeps. Source
+# sentences are passed by the model with the import; duplicate sentences are
+# rejected library-wide and the model writes a fresh one (vocab_examples).
+#
 # The optional QQ channel has two transports:
 # 1. built-in (default when configured in the panel): this plugin connects to the
 #    QQ 开放平台 itself with an AppID / AppSecret, no third-party plugin. The
@@ -77,6 +88,8 @@
         # frequency = ask exam high-frequency new words first (default); import = import order.
         newWordOrder: frequency
         maxRepsPerDay: 3
+        spellingAfterCorrect: 3
+        maxExamplesPerWord: 3
         wrongPassPerDay: true
         wrongInject: 2
         retryDelayMinutes: 5
