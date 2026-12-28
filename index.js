@@ -413,12 +413,40 @@ function endOfToday() {
 // Optional services (workspace registry, jobs, subagents, terminals) are read
 // with ctx.get() so this plugin still activates in profiles that mount only a
 // subset of them.
-export const inject = ['tools', 'systemPrompt', 'webServer', 'sessionController', 'agents', 'timer']
+// DSH 0.4 renamed the timer helper service to `std:timer` (ctx.get('std:timer'));
+// older hosts provided it under the name `timer`. The plugin looks up whichever
+// exists at call time, so it must not list `timer` as a hard dependency.
+export const inject = ['tools', 'systemPrompt', 'webServer', 'sessionController', 'agents']
 
 export function apply(ctx, config) {
   const cfg = resolveConfig(config)
   const ledgerPath = join(cfg.dataDir, 'ledger.json')
   const settingsPath = join(cfg.dataDir, 'settings.json')
+  const timerOf = () => {
+    try {
+      const std = typeof ctx.get === 'function' ? ctx.get('std:timer') : null
+      if (std && typeof std.interval === 'function') return std
+    } catch {
+      /* the service may not be mounted */
+    }
+    return ctx.timer || null
+  }
+  // Bind a periodic/one-shot timer through the host helper when available and
+  // fall back to the standard timer functions (always unref'ed).
+  const scheduleInterval = (callback, ms) => {
+    const helper = timerOf()
+    if (helper && typeof helper.interval === 'function') return helper.interval(callback, ms)
+    const handle = setInterval(callback, ms)
+    handle.unref?.()
+    return () => clearInterval(handle)
+  }
+  const scheduleTimeout = (callback, ms) => {
+    const helper = timerOf()
+    if (helper && typeof helper.timeout === 'function') return helper.timeout(callback, ms)
+    const handle = setTimeout(callback, ms)
+    handle.unref?.()
+    return () => clearTimeout(handle)
+  }
 
   let state = loadLedger()
   let settings = loadSettings()
@@ -2830,8 +2858,8 @@ export function apply(ctx, config) {
     }
   }
 
-  ctx.effect(() => ctx.timer.interval(checkReminder, REMINDER_TICK_MS), `${PLUGIN}: reminder timer`)
-  ctx.effect(() => ctx.timer.timeout(checkReminder, 2_000), `${PLUGIN}: reminder startup check`)
+  ctx.effect(() => scheduleInterval(checkReminder, REMINDER_TICK_MS), `${PLUGIN}: reminder timer`)
+  ctx.effect(() => scheduleTimeout(checkReminder, 2_000), `${PLUGIN}: reminder startup check`)
 
   // ── Proactive QQ question push (req: 复习词到期时自动推送提问) ────────────
   // A reminder line is passive; this actually asks the first due review word in
@@ -2881,7 +2909,7 @@ export function apply(ctx, config) {
     ctx.logger?.info?.(`${PLUGIN}: [qq] due push #${state.duePushCount} today (${due.length} due reviews)`)
   }
 
-  ctx.effect(() => ctx.timer.interval(checkDuePush, REMINDER_TICK_MS), `${PLUGIN}: due-push timer`)
+  ctx.effect(() => scheduleInterval(checkDuePush, REMINDER_TICK_MS), `${PLUGIN}: due-push timer`)
 
   // ── Weekly coaching (v2.5.0) ─────────────────────────────────────────────
   // Once a week the plugin hands the model a deterministic digest of the last
@@ -3119,8 +3147,8 @@ export function apply(ctx, config) {
     if (result.ok) ctx.logger?.info?.(`${PLUGIN}: weekly report requested in ${target}`)
   }
 
-  ctx.effect(() => ctx.timer.interval(checkWeekly, REMINDER_TICK_MS), `${PLUGIN}: weekly timer`)
-  ctx.effect(() => ctx.timer.timeout(checkWeekly, 20_000), `${PLUGIN}: weekly startup check`)
+  ctx.effect(() => scheduleInterval(checkWeekly, REMINDER_TICK_MS), `${PLUGIN}: weekly timer`)
+  ctx.effect(() => scheduleTimeout(checkWeekly, 20_000), `${PLUGIN}: weekly startup check`)
 
   // ── Strong-pause Stop (req. 8) ───────────────────────────────────────────
   // Same cancellation sequence as dsh-interrupt-button: cancel the selected
